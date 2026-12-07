@@ -16,18 +16,18 @@ publish = false # Server binary plus demos; not a library for crates.io.
 exclude = ["bench", "demos"]
 
 [dependencies]
-encoding_rs = "0.8.35" # Charset label lookup, the same version lol-html uses.
-mime = "0.3.17" # Reads `<meta http-equiv>` charsets the way lol-html does.
+encoding_rs = "0.8.44" # Charset label lookup, the same version lol-html uses.
+mime = "0.3.18" # Reads `<meta http-equiv>` charsets the way lol-html does.
 htmlize = { version = "1", features = ["unescape"] }
-lol_html = "3.0.1"
+lol_html = "3.0.3"
 mimalloc = "0.1.52"
-prost = "0.14.4"
-tokio = { version = "1.53.1", features = ["full"] }
+prost = "0.14.6"
+tokio = { version = "1.54.1", features = ["full"] }
 tokio-stream = { version = "0.1.19", features = ["sync"] }
-tonic = { version = "0.14.6", features = ["gzip", "zstd"] }
-tonic-health = "0.14.6"
-tonic-prost = "0.14.6"
-tonic-reflection = "0.14.6"
+tonic = { version = "0.14.9", features = ["gzip", "zstd"] }
+tonic-health = "0.14.9"
+tonic-prost = "0.14.9"
+tonic-reflection = "0.14.9"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
