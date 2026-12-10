@@ -19,7 +19,7 @@ repositories {
 // against.
 ext {
     grpcVersion = '1.86.0'
-    protobufVersion = '4.36.2'
+    protobufVersion = '4.37.0'
 }
 
 dependencies {
