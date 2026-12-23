@@ -49,17 +49,22 @@ One line per event, terse and field-ordered so the three can be diffed:
 $ node cli.js ../sample-data/cdata_svg.html "a[href]"
 started encoding=UTF-8 rules=1
 doctype rule=doc name="html" public="" system=""
-element rule=r0 tag=a ns=NAMESPACE_SVG void=false attrs=[href="#target"]
-endtag rule=r0 tag=a
-element rule=r0 tag=a ns=NAMESPACE_HTML void=false attrs=[href="#html"]
-text rule=r0 type=TEXT_TYPE_DATA last=true value="An HTML anchor, same tag name, different namespace."
-endtag rule=r0 tag=a
+element rule=r0 match=1 open=0 tag=a ns=NAMESPACE_SVG void=false attrs=[href="#target"]
+endtag rule=r0 match=1 tag=a
+element rule=r0 match=2 open=0 tag=a ns=NAMESPACE_HTML void=false attrs=[href="#html"]
+text rule=r0 match=2 type=TEXT_TYPE_DATA last=true value="An HTML anchor, same tag name, different namespace."
+endtag rule=r0 match=2 tag=a
 finished bytes=305 bailed=false counts=[r0:2]
 ```
 
 Two `<a>` elements with the same tag name in different namespaces, which is
 the sort of thing that quietly poisons a link extractor built on tag names
 alone.
+
+`match` counts a rule's matches from 1 and is the same on an element, its text,
+its comments and its end tag, so content can be put with its element. `open` is
+how many matches of that rule were open already. Document-scope events have
+`match=0`; a `doctype` line has no `match`.
 
 Common flags: `--spans` (byte ranges), `--script-text` (also report `<script>`
 and `<style>` contents), `--all-text` (every text type, including the two that
@@ -172,7 +177,7 @@ Try the ones that fail on purpose:
 ```bash
 node cli.js ../sample-data/ambiguity_select_xmp_script.html '*'
 # ...
-# element rule=r0 tag=select ns=NAMESPACE_HTML void=false attrs=[]
+# element rule=r0 match=4 open=2 tag=select ns=NAMESPACE_HTML void=false attrs=[]
 # error code=PARSE_ERROR_CODE_PARSING_AMBIGUITY message="The parser has encountered a text content tag (`<xmp>`) ..."
 
 node cli.js ../sample-data/utf16.html '*' --encoding=utf-16le

@@ -260,6 +260,8 @@ public final class LolHtmlDemo {
                         .map(a -> a.getName() + "=" + quote(a.getValue()))
                         .collect(Collectors.joining(" "));
                 return join("element rule=" + e.getRuleId(),
+                        "match=" + e.getMatchOrdinal(),
+                        "open=" + e.getOpenMatches(),
                         "tag=" + e.getTagName(),
                         "ns=" + e.getNamespace(),
                         "void=" + !e.getCanHaveContent(),
@@ -269,6 +271,7 @@ public final class LolHtmlDemo {
             case TEXT -> {
                 var e = response.getText();
                 return join("text rule=" + e.getRuleId(),
+                        "match=" + e.getMatchOrdinal(),
                         "type=" + e.getTextType(),
                         "last=" + e.getLastInNode(),
                         "value=" + quote(e.getText()),
@@ -277,6 +280,7 @@ public final class LolHtmlDemo {
             case COMMENT -> {
                 var e = response.getComment();
                 return join("comment rule=" + e.getRuleId(),
+                        "match=" + e.getMatchOrdinal(),
                         "value=" + quote(e.getText()),
                         e.hasSpan() ? span(e.getSpan()) : "");
             }
@@ -290,6 +294,7 @@ public final class LolHtmlDemo {
             case END_TAG -> {
                 var e = response.getEndTag();
                 return join("endtag rule=" + e.getRuleId(),
+                        "match=" + e.getMatchOrdinal(),
                         "tag=" + e.getName(),
                         e.hasSpan() ? span(e.getSpan()) : "");
             }

@@ -92,6 +92,13 @@ cd demos/node-client && npm install && npm start   # http://127.0.0.1:8080
 
 ## Configuration
 
+To run it locally with other settings, set them in front of the command; Ctrl-C
+or SIGTERM lets open streams finish:
+
+```bash
+RUST_LOG=debug GRPC_LOL_HTML_ADDR=127.0.0.1:50057 cargo run --release
+```
+
 All optional, read at startup. Every one but the address is a positive whole
 number; zero or anything that does not parse stops the server with an error
 naming the variable, rather than falling back to the default:
@@ -138,7 +145,10 @@ largest recent response takes at that rate: 16 seconds a MiB.
 Events wait in a per-stream buffer bounded in bytes; when it is full the parse
 waits for the client, and so does the reading of the upload. A client that takes nothing for the send timeout gets `RESOURCE_EXHAUSTED`,
 its unsent events are discarded, and its stream slot goes back to the pool,
-so 64 clients that never read cannot lock the service out. Set the buffer
+so 64 clients that never read cannot lock the service out. A client that
+cancels its call does not wait for that timeout: the slot is free at once when no
+parse is running, and otherwise as soon as the chunks the server has already
+received are parsed. Set the buffer
 below 64 KiB and events go out in DATA frames small enough for some HTTP/2
 clients to treat as a flood.
 
@@ -442,7 +452,7 @@ needs neither buf nor protoc.
 
 ```bash
 cargo build --release
-cargo test                                              # 86 tests
+cargo test                                              # 111 tests
 cargo clippy --all-targets --all-features -- -Dwarnings
 buf lint && buf build
 buf generate                                            # regenerate src/gen
