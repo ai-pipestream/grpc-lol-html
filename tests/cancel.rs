@@ -9,7 +9,7 @@
 //! Only one stream is allowed, so the next call shows whether it did.
 
 use std::net::SocketAddr;
-use std::sync::{Mutex, Once};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use tokio::sync::mpsc;
@@ -29,14 +29,16 @@ const TIMEOUT: Duration = Duration::from_secs(60);
 /// cancelled call.
 const AT_ONCE: Duration = Duration::from_secs(10);
 
-/// What the server logged, for every test of this binary.
-static LOG: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+/// What the server logs once a parse is done and its result is queued.
+const FINISHED: &str = "stream finished";
 
-struct LogWriter;
+/// What one test's server logged.
+#[derive(Clone, Default)]
+struct Log(Arc<Mutex<Vec<u8>>>);
 
-impl std::io::Write for LogWriter {
+impl std::io::Write for Log {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        LOG.lock().unwrap().extend_from_slice(bytes);
+        self.0.lock().unwrap().extend_from_slice(bytes);
         Ok(bytes.len())
     }
     fn flush(&mut self) -> std::io::Result<()> {
@@ -44,16 +46,34 @@ impl std::io::Write for LogWriter {
     }
 }
 
+impl Log {
+    fn contains(&self, text: &str) -> bool {
+        String::from_utf8(self.0.lock().unwrap().clone())
+            .unwrap()
+            .contains(text)
+    }
+}
+
+/// A server with one stream slot, on the runtime of the test that started it.
+struct OneSlotServer {
+    addr: SocketAddr,
+    log: Log,
+    /// Tests run on one thread each, and so does everything that logs in the
+    /// server of one, so each test reads its own log only.
+    _logging: tracing::subscriber::DefaultGuard,
+}
+
 /// A server with one stream slot and `buffer` bytes of room for events.
-async fn one_slot_server(buffer: usize) -> SocketAddr {
-    static INIT: Once = Once::new();
-    INIT.call_once(|| {
+async fn one_slot_server(buffer: usize) -> OneSlotServer {
+    let log = Log::default();
+    let writer = log.clone();
+    let logging = tracing::subscriber::set_default(
         tracing_subscriber::fmt()
             .with_ansi(false)
-            .with_writer(|| LogWriter)
-            .init();
-    });
-    serve(
+            .with_writer(move || writer.clone())
+            .finish(),
+    );
+    let addr = serve(
         LolHtmlGrpc::new()
             .with_max_concurrent_streams(1)
             .with_outbound_buffer_bytes(buffer)
@@ -61,20 +81,29 @@ async fn one_slot_server(buffer: usize) -> SocketAddr {
             .with_send_timeout(TIMEOUT)
             .into_service(),
     )
-    .await
+    .await;
+    OneSlotServer {
+        addr,
+        log,
+        _logging: logging,
+    }
 }
 
-/// A call whose client reads nothing. Dropping it cancels the call.
+/// A call its test reads as far as it wants to. Dropping it cancels the call.
 struct OpenCall {
     upload: Option<mpsc::Sender<pb::ExtractRequest>>,
     responses: Streaming<pb::ExtractResponse>,
 }
 
 /// Open a call and upload `document` in one chunk, leaving the upload open.
-async fn open_call(addr: SocketAddr, options: pb::ExtractOptions, document: &[u8]) -> OpenCall {
+async fn open_call(
+    server: &OneSlotServer,
+    options: pb::ExtractOptions,
+    document: &[u8],
+) -> OpenCall {
     // A small window, so that a client that does not read holds the server
     // up after kilobytes.
-    let mut client = connect_with_window(addr, 64 * 1024).await;
+    let mut client = connect_with_window(server.addr, 64 * 1024).await;
     let (upload, frames) = mpsc::channel(2);
     upload.send(options_frame(options)).await.unwrap();
     upload.send(chunk_frame(document)).await.unwrap();
@@ -108,14 +137,16 @@ async fn small_call(addr: SocketAddr) -> Result<(), Status> {
     Ok(())
 }
 
-async fn assert_slot_is_taken(addr: SocketAddr) {
-    let refused = small_call(addr).await.expect_err("the only slot is taken");
+async fn assert_slot_is_taken(server: &OneSlotServer) {
+    let refused = small_call(server.addr)
+        .await
+        .expect_err("the only slot is taken");
     assert_eq!(refused.code(), Code::ResourceExhausted, "{refused:?}");
 }
 
-async fn assert_slot_comes_back(addr: SocketAddr) {
+async fn assert_slot_comes_back(server: &OneSlotServer) {
     let cancelled = Instant::now();
-    while let Err(status) = small_call(addr).await {
+    while let Err(status) = small_call(server.addr).await {
         assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}");
         assert!(
             cancelled.elapsed() < AT_ONCE,
@@ -124,38 +155,44 @@ async fn assert_slot_comes_back(addr: SocketAddr) {
         );
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
-    let log = String::from_utf8(LOG.lock().unwrap().clone()).unwrap();
-    assert!(log.contains("extract"), "the server's log is captured");
-    assert!(!log.contains("client stopped reading"), "{log}");
+    // The small call that got the slot has just logged this.
+    assert!(server.log.contains(FINISHED), "the log is captured");
+    assert!(!server.log.contains("client stopped reading"));
 }
 
 /// The upload is open and the server waits for its next chunk.
 #[tokio::test]
 async fn a_cancelled_call_frees_its_slot_at_once() {
-    let addr = one_slot_server(64 << 20).await;
-    let call = open_call(addr, every_anchor(), &anchors(1 << 20)).await;
-    assert_slot_is_taken(addr).await;
+    let server = one_slot_server(64 << 20).await;
+    let mut call = open_call(&server, every_anchor(), b"<a x=\"1\">").await;
+    // One event is far less than a batch, so the server sends it only when it
+    // has parsed the chunk and turns to wait for the next one.
+    assert!(call.responses.message().await.unwrap().is_some());
+    assert_slot_is_taken(&server).await;
 
     drop(call);
 
-    assert_slot_comes_back(addr).await;
+    assert_slot_comes_back(&server).await;
 }
 
 /// The upload is complete and the parse is done; its events wait for a client
 /// that does not read them.
 #[tokio::test]
 async fn a_cancelled_call_frees_its_slot_while_its_result_waits() {
-    let addr = one_slot_server(64 << 20).await;
-    let mut call = open_call(addr, every_anchor(), &anchors(256 * 1024)).await;
+    let server = one_slot_server(64 << 20).await;
+    // Megabytes of events, with a client that takes kilobytes.
+    let mut call = open_call(&server, every_anchor(), &anchors(256 * 1024)).await;
     call.upload = None;
-    // Long enough for the parse of a small document to end. If it has not,
-    // the test cancels an earlier state, which must give the slot back too.
-    tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_slot_is_taken(addr).await;
+    let uploaded = Instant::now();
+    while !server.log.contains(FINISHED) {
+        assert!(uploaded.elapsed() < TIMEOUT, "the parse never finished");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_slot_is_taken(&server).await;
 
     drop(call);
 
-    assert_slot_comes_back(addr).await;
+    assert_slot_comes_back(&server).await;
 }
 
 /// The parse waits for room in the outbound buffer, on a blocking thread.
@@ -163,28 +200,33 @@ async fn a_cancelled_call_frees_its_slot_while_its_result_waits() {
 async fn a_blocked_handler_sees_the_cancel() {
     // The document's events are hundreds of times the buffer and the client's
     // window, so the parse cannot end before the client reads.
-    let addr = one_slot_server(4 * 1024).await;
-    let mut call = open_call(addr, every_anchor(), &anchors(1 << 20)).await;
+    let server = one_slot_server(4 * 1024).await;
+    let mut call = open_call(&server, every_anchor(), &anchors(1 << 20)).await;
     assert!(call.responses.message().await.unwrap().is_some());
     tokio::time::sleep(Duration::from_millis(500)).await;
-    assert_slot_is_taken(addr).await;
+    assert_slot_is_taken(&server).await;
 
     drop(call);
 
-    assert_slot_comes_back(addr).await;
+    assert_slot_comes_back(&server).await;
 }
 
-/// A parse that matches nothing emits nothing, so no failed send can tell it
-/// that the client is gone. The slot comes back once the chunk is parsed.
+/// A parse that matches nothing more emits nothing more, so no failed send
+/// can tell it that the client is gone. The slot comes back once the chunk is
+/// parsed.
 #[tokio::test]
-async fn a_cancelled_call_with_no_matches_frees_its_slot_when_the_chunk_ends() {
-    let addr = one_slot_server(64 << 20).await;
+async fn a_cancelled_call_with_no_more_matches_frees_its_slot_when_the_chunk_ends() {
+    let server = one_slot_server(64 << 20).await;
     let mut options = every_anchor();
     options.rules[0].selector = "video".to_owned();
-    let call = open_call(addr, options, &anchors(8 << 20)).await;
-    assert_slot_is_taken(addr).await;
+    // Several batches of events, then megabytes without a match, in one chunk:
+    // the first event reaches the client while the chunk is being parsed.
+    let mut document = b"<video x=\"1\">".repeat(2_000);
+    document.extend(anchors(8 << 20));
+    let mut call = open_call(&server, options, &document).await;
+    assert!(call.responses.message().await.unwrap().is_some());
 
     drop(call);
 
-    assert_slot_comes_back(addr).await;
+    assert_slot_comes_back(&server).await;
 }

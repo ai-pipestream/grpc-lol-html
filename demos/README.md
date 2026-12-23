@@ -64,7 +64,7 @@ alone.
 `match` counts a rule's matches from 1 and is the same on an element, its text,
 its comments and its end tag, so content can be put with its element. `open` is
 how many matches of that rule were open already. Document-scope events have
-`match=0`.
+`match=0`; a `doctype` line has no `match`.
 
 Common flags: `--spans` (byte ranges), `--script-text` (also report `<script>`
 and `<style>` contents), `--all-text` (every text type, including the two that
