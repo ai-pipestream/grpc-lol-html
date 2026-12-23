@@ -5,9 +5,9 @@
 //! A full batch releases itself (see [`crate::outbound`]). A page with a few
 //! matches never fills one, so the driver also releases what is queued
 //! whenever it is about to wait for the upload, and, while the parse runs,
-//! whenever [`gap`] has passed since the last time. Without the second rule
-//! a client that uploads faster than the server parses would see its first
-//! match only after the last byte was parsed.
+//! on a clock. Without the clock a client that uploads faster than the
+//! server parses would see its first match only after the last byte was
+//! parsed.
 
 use std::future::Future;
 use std::task::Poll;
@@ -20,45 +20,63 @@ use tonic::{Status, Streaming};
 use crate::outbound::Outbound;
 use crate::proto::v1 as pb;
 
-/// The shortest time between two timed releases.
+/// The time between two timed releases.
 const RELEASE_AFTER: Duration = Duration::from_millis(20);
 
-/// How long a call that has run for `age` waits before it next releases
-/// events that do not fill a batch.
+/// The bytes of events that make a timed release a DATA frame of its own
+/// without harm.
 ///
-/// It grows with the call, so that a call makes fewer than a hundred timed
-/// releases an hour. Each can be a tiny DATA frame, and h2 (0.4.18 onward)
-/// closes the connection of a client that has let some hundred of them pile
-/// up unread, which at a fixed rate of fifty a second takes a few seconds.
-fn gap(age: Duration) -> Duration {
-    RELEASE_AFTER.max(age / 8)
-}
+/// h2 (0.4.18 onward) closes a connection on which too many frames under 256
+/// bytes pile up unread, whichever calls they belong to: some 140 of them
+/// with the smallest window. The server cannot see what the client has read,
+/// so the clock leaves less than this queued, but for one small release a
+/// call (see [`EARLY_CALLS`]). It is four times h2's figure because a
+/// response may be compressed.
+const FULL_FRAME: usize = 1024;
+
+/// How many calls may run at once for one of them to release its first match
+/// however small it is.
+///
+/// Every call already sends two frames that can be tiny, its `started` and
+/// its result. With the smallest window, h2 bears that from as many calls as
+/// the server runs at once by default, and one more from about this many.
+pub const EARLY_CALLS: usize = 24;
 
 /// The release clock of one call.
 pub struct Releases<'a> {
     outbound: &'a Outbound,
-    started: Instant,
     due: Instant,
+    /// How many calls run now, this one included.
+    running: &'a (dyn Fn() -> usize + Sync),
+    /// The call has had its one small release.
+    small_sent: bool,
 }
 
 impl<'a> Releases<'a> {
     /// Start the clock.
-    pub fn new(outbound: &'a Outbound) -> Self {
-        let started = Instant::now();
+    pub fn new(outbound: &'a Outbound, running: &'a (dyn Fn() -> usize + Sync)) -> Self {
         Self {
             outbound,
-            started,
-            due: started + gap(Duration::ZERO),
+            due: Instant::now() + RELEASE_AFTER,
+            running,
+            small_sent: false,
         }
     }
 
-    /// Release what is queued if that is due.
+    /// Release what is queued if that is due and it is enough.
     fn release_if_due(&mut self) {
         let now = Instant::now();
-        if now >= self.due {
-            self.outbound.flush();
-            self.due = now + gap(now - self.started);
+        if now < self.due {
+            return;
         }
+        let least = if self.small_sent || (self.running)() > EARLY_CALLS {
+            FULL_FRAME
+        } else {
+            0
+        };
+        let released = self.outbound.flush_at_least(least);
+        self.small_sent |= (1..FULL_FRAME).contains(&released);
+        self.due = now + RELEASE_AFTER;
     }
 
     /// Wait for a step of the parse, releasing its events on time.
@@ -86,7 +104,7 @@ impl<'a> Releases<'a> {
     /// Events are released when the driver is about to wait, not after every
     /// chunk. Released per chunk, a client that uploads small chunks faster
     /// than they are parsed gets one tiny DATA frame each, which h2 takes for
-    /// a flood (see [`gap`]).
+    /// a flood (see [`FULL_FRAME`]).
     pub async fn next_frame(
         &self,
         inbound: &mut Streaming<pb::ExtractRequest>,
@@ -145,7 +163,7 @@ mod tests {
             first
         });
 
-        let ended = Releases::new(&outbound).during(step).await.unwrap();
+        let ended = Releases::new(&outbound, &|| 1).during(step).await.unwrap();
         assert_eq!(ended, Ok(()), "the event came out during the step");
         assert_eq!(reader.await.unwrap().unwrap().unwrap(), event("early"));
     }
@@ -157,7 +175,7 @@ mod tests {
         outbound
             .send_blocking(event("early"), Duration::from_secs(5))
             .unwrap();
-        let mut releases = Releases::new(&outbound);
+        let mut releases = Releases::new(&outbound, &|| 1);
         let reader = tokio::spawn(async move { stream.next().await });
 
         let started = Instant::now();
@@ -171,17 +189,68 @@ mod tests {
         assert_eq!(reader.await.unwrap().unwrap().unwrap(), event("early"));
     }
 
-    /// An hour of matches that never fill a batch stays below the number of
-    /// tiny frames that h2 lets a client leave unread.
-    #[test]
-    fn a_call_makes_few_timed_releases() {
-        assert_eq!(gap(Duration::ZERO), RELEASE_AFTER);
-        let mut age = Duration::ZERO;
-        let mut releases = 0;
-        while age < Duration::from_secs(3600) {
-            age += gap(age);
-            releases += 1;
+    /// Look at the clock as if it were due.
+    fn when_due(releases: &mut Releases<'_>) {
+        releases.due = Instant::now();
+        releases.release_if_due();
+    }
+
+    /// Whether the stream has an event to hand over now.
+    async fn next_now(
+        stream: &mut (impl tokio_stream::Stream<Item = Result<pb::ExtractResponse, Status>> + Unpin),
+    ) -> Option<pb::ExtractResponse> {
+        let next =
+            std::future::poll_fn(|cx| Poll::Ready(std::pin::Pin::new(&mut *stream).poll_next(cx)));
+        match next.await {
+            Poll::Ready(event) => Some(event.expect("the stream goes on").unwrap()),
+            Poll::Pending => None,
         }
-        assert!(releases < 100, "{releases} releases");
+    }
+
+    /// The first match goes out alone however small. Later ones wait until
+    /// together they are no tiny frame.
+    #[tokio::test]
+    async fn only_the_first_timed_release_may_be_small() {
+        let (outbound, mut stream) = channel(1 << 20);
+        let queue = |id: &str| {
+            outbound
+                .send_blocking(event(id), Duration::from_secs(5))
+                .unwrap();
+        };
+        let mut releases = Releases::new(&outbound, &|| EARLY_CALLS);
+
+        // Nothing queued is no release.
+        when_due(&mut releases);
+        queue("first");
+        when_due(&mut releases);
+        assert_eq!(next_now(&mut stream).await, Some(event("first")));
+
+        let half = "x".repeat(FULL_FRAME / 2);
+        queue(&half);
+        when_due(&mut releases);
+        assert_eq!(next_now(&mut stream).await, None, "a second small one");
+        queue(&half);
+        when_due(&mut releases);
+        assert_eq!(next_now(&mut stream).await, Some(event(&half)));
+        assert_eq!(next_now(&mut stream).await, Some(event(&half)));
+    }
+
+    /// With many calls running none of them makes a small release, until
+    /// enough of them have ended.
+    #[tokio::test]
+    async fn a_busy_server_makes_no_small_releases() {
+        let (outbound, mut stream) = channel(1 << 20);
+        let running = std::sync::atomic::AtomicUsize::new(EARLY_CALLS + 1);
+        let count = || running.load(std::sync::atomic::Ordering::Relaxed);
+        let mut releases = Releases::new(&outbound, &count);
+        outbound
+            .send_blocking(event("first"), Duration::from_secs(5))
+            .unwrap();
+
+        when_due(&mut releases);
+        assert_eq!(next_now(&mut stream).await, None);
+        running.store(EARLY_CALLS, std::sync::atomic::Ordering::Relaxed);
+        when_due(&mut releases);
+        assert_eq!(next_now(&mut stream).await, Some(event("first")));
     }
 }

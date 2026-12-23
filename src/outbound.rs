@@ -105,6 +105,7 @@ pub fn channel(capacity: usize) -> (Outbound, OutboundStream) {
             queued: 0,
             released: 0,
             unreleased: 0,
+            unreleased_len: 0,
             producers: 1,
             ended: false,
             delivered: false,
@@ -236,8 +237,11 @@ struct State {
     queued: usize,
     /// How many events at the front of `queue` the stream may take.
     released: usize,
-    /// Bytes queued since the last release.
+    /// Bytes charged since the last release.
     unreleased: usize,
+    /// The encoded size of those events, which is about what they take on
+    /// the wire.
+    unreleased_len: usize,
     /// Live producer handles.
     producers: usize,
     /// A terminal item is queued, so nothing more is accepted.
@@ -290,6 +294,7 @@ impl State {
     fn release(&mut self) -> Option<Waker> {
         self.released = self.queue.len();
         self.unreleased = 0;
+        self.unreleased_len = 0;
         if self.released == 0 {
             None
         } else {
@@ -390,6 +395,7 @@ impl Outbound {
         });
         state.queued += cost;
         state.unreleased += cost;
+        state.unreleased_len += size;
         let waker = if state.unreleased >= self.shared.release_bytes {
             state.release()
         } else {
@@ -405,10 +411,23 @@ impl Outbound {
     /// Release whatever is queued to the response stream, without waiting
     /// for a full batch.
     pub fn flush(&self) {
-        let waker = self.shared.lock().release();
+        self.flush_at_least(0);
+    }
+
+    /// Release what is queued if its encoded events are `least` bytes or
+    /// more, and return how many bytes that released.
+    pub fn flush_at_least(&self, least: usize) -> usize {
+        let mut state = self.shared.lock();
+        let len = state.unreleased_len;
+        if len < least {
+            return 0;
+        }
+        let waker = state.release();
+        drop(state);
         if let Some(waker) = waker {
             waker.wake();
         }
+        len
     }
 
     /// End the call with `status` now, discarding everything still queued,

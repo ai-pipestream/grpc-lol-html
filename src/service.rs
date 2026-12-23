@@ -154,6 +154,7 @@ pub struct LolHtmlGrpc {
     outbound_buffer_bytes: usize,
     memory_ceiling: usize,
     stream_permits: Arc<Semaphore>,
+    max_concurrent_streams: usize,
 }
 
 impl Default for LolHtmlGrpc {
@@ -174,6 +175,7 @@ impl LolHtmlGrpc {
             outbound_buffer_bytes: DEFAULT_OUTBOUND_BUFFER_BYTES,
             memory_ceiling: DEFAULT_MEMORY_CEILING_BYTES,
             stream_permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_STREAMS)),
+            max_concurrent_streams: DEFAULT_MAX_CONCURRENT_STREAMS,
         }
     }
 
@@ -226,6 +228,7 @@ impl LolHtmlGrpc {
     #[must_use]
     pub fn with_max_concurrent_streams(mut self, max: usize) -> Self {
         self.stream_permits = Arc::new(Semaphore::new(max));
+        self.max_concurrent_streams = max;
         self
     }
 
@@ -317,10 +320,14 @@ impl pb::lol_html_service_server::LolHtmlService for LolHtmlGrpc {
             send_timeout: self.send_timeout,
         };
 
+        let permits = Arc::clone(&self.stream_permits);
+        let max_concurrent_streams = self.max_concurrent_streams;
+        let running = move || max_concurrent_streams - permits.available_permits();
+
         let span = tracing::info_span!("extract", rules = compiled.rules.len());
         tokio::spawn(
             async move {
-                let ending = drive(&mut inbound, compiled, &outbound, limits).await;
+                let ending = drive(&mut inbound, compiled, &outbound, limits, &running).await;
 
                 // Queued events are memory the stream slot accounts for, so
                 // the slot is held until the client has taken them, or has
@@ -438,6 +445,7 @@ async fn drive(
     compiled: CompiledOptions,
     outbound: &Outbound,
     limits: Limits,
+    running: &(dyn Fn() -> usize + Sync),
 ) -> Ending {
     let started_at = Instant::now();
     let counters: Vec<Arc<AtomicU64>> = compiled
@@ -475,7 +483,7 @@ async fn drive(
     }
 
     let mut bytes_parsed = 0u64;
-    let mut releases = Releases::new(outbound);
+    let mut releases = Releases::new(outbound, running);
 
     // An open stream whose client has gone quiet still holds a task and a
     // parser, so silence is bounded. The idle deadline moves on only with a

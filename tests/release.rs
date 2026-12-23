@@ -63,3 +63,65 @@ async fn a_match_does_not_wait_for_the_rest_of_an_uploaded_document() {
         "the match came after {matched:?}, the result after {finished:?}"
     );
 }
+
+/// A client that runs many calls on one connection and reads them one after
+/// another leaves the early batches of the others unread. They must not add
+/// up to what its HTTP/2 library takes for a flood of tiny frames, for which
+/// it closes the connection and every call on it.
+#[tokio::test]
+async fn unread_early_batches_do_not_cost_the_connection() {
+    // As many as the server runs at once.
+    const CALLS: usize = 64;
+    // The matches of a call are less than a full batch, and those of all
+    // calls fit the connection's window, or the calls that are not read yet
+    // would block the one that is.
+    const MATCHES: usize = 16;
+    let gap = if cfg!(debug_assertions) {
+        48 << 10
+    } else {
+        512 << 10
+    };
+    let document = b"<h1>x</h1>"
+        .iter()
+        .copied()
+        .chain(b"<b>x</b>".iter().copied().cycle().take(gap))
+        .collect::<Vec<u8>>()
+        .repeat(MATCHES);
+    let options = pb::ExtractOptions {
+        rules: vec![pb::ExtractRule {
+            id: "h1".to_owned(),
+            selector: "h1".to_owned(),
+            captures: vec![pb::Capture::TagName as i32],
+        }],
+        ..Default::default()
+    };
+
+    let addr = serve(LolHtmlGrpc::new().into_service()).await;
+    let client = connect_with_window(addr, 65_535).await;
+    let mut streams = Vec::with_capacity(CALLS);
+    for _ in 0..CALLS {
+        let frames = [options_frame(options.clone()), chunk_frame(&document)];
+        let opened = client
+            .clone()
+            .extract(tokio_stream::iter(frames))
+            .await
+            .expect("open the call");
+        streams.push(opened.into_inner());
+    }
+
+    for (call, mut stream) in streams.into_iter().enumerate() {
+        let (mut matches, mut finished) = (0, false);
+        while let Some(response) = stream
+            .message()
+            .await
+            .unwrap_or_else(|status| panic!("call {call}: {status}"))
+        {
+            match response.event {
+                Some(Event::Element(_)) => matches += 1,
+                Some(Event::Finished(_)) => finished = true,
+                _ => {}
+            }
+        }
+        assert_eq!((matches, finished), (MATCHES, true), "call {call}");
+    }
+}
