@@ -79,8 +79,8 @@ type Item = Result<pb::ExtractResponse, Status>;
 /// and h2 (0.4.18 onward) treats a pile of unread tiny frames as a flood and
 /// closes the connection. Batches of about this much are roughly what tonic
 /// gathers into one frame anyway, and the driver [flushes](Outbound::flush)
-/// whenever it is about to wait for the client's next chunk, so nothing waits
-/// on a batch that is not coming.
+/// on time and whenever it is about to wait for the client's next chunk (see
+/// [`crate::release`]), so nothing waits on a batch that is not coming.
 const RELEASE_BYTES: usize = 32 * 1024;
 
 /// The slowest a client may read one event without being taken for one that

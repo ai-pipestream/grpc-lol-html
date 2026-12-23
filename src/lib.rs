@@ -29,6 +29,7 @@ pub mod convert;
 pub mod errors;
 pub mod outbound;
 pub mod proto;
+pub mod release;
 pub mod rules;
 pub mod service;
 

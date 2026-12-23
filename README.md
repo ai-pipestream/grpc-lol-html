@@ -269,6 +269,12 @@ Small outputs fit in the buffer and work anyway, which is what makes this easy
 to ship. Read on a second thread, or with an async or callback API, the same
 as any bidirectional stream.
 
+Matches are sent in batches of about 32 KiB, and sooner when a batch does not
+fill: when the server waits for more of the upload, and otherwise 20 ms after
+the last time, or after an eighth of the time the call has run if that is
+longer. So a page with one match near its start sends it early, also when the
+upload is faster than the parse.
+
 ## Selectors: what compiles and what does not
 
 Wider than "no tree, no selectors" suggests, and the line is worth knowing.
