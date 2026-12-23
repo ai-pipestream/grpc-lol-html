@@ -177,7 +177,7 @@ Try the ones that fail on purpose:
 ```bash
 node cli.js ../sample-data/ambiguity_select_xmp_script.html '*'
 # ...
-# element rule=r0 match=1 open=0 tag=select ns=NAMESPACE_HTML void=false attrs=[]
+# element rule=r0 match=4 open=2 tag=select ns=NAMESPACE_HTML void=false attrs=[]
 # error code=PARSE_ERROR_CODE_PARSING_AMBIGUITY message="The parser has encountered a text content tag (`<xmp>`) ..."
 
 node cli.js ../sample-data/utf16.html '*' --encoding=utf-16le

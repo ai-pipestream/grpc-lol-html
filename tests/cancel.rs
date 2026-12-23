@@ -95,6 +95,19 @@ struct OpenCall {
     responses: Streaming<pb::ExtractResponse>,
 }
 
+impl OpenCall {
+    /// Read up to the first match. The events before it say that the call
+    /// started, which the server sends before it has a document.
+    async fn read_a_match(&mut self) {
+        loop {
+            let event = self.responses.message().await.unwrap().expect("a match");
+            if let Some(pb::extract_response::Event::Element(_)) = event.event {
+                return;
+            }
+        }
+    }
+}
+
 /// Open a call and upload `document` in one chunk, leaving the upload open.
 async fn open_call(
     server: &OneSlotServer,
@@ -167,7 +180,7 @@ async fn a_cancelled_call_frees_its_slot_at_once() {
     let mut call = open_call(&server, every_anchor(), b"<a x=\"1\">").await;
     // One event is far less than a batch, so the server sends it only when it
     // has parsed the chunk and turns to wait for the next one.
-    assert!(call.responses.message().await.unwrap().is_some());
+    call.read_a_match().await;
     assert_slot_is_taken(&server).await;
 
     drop(call);
@@ -198,11 +211,11 @@ async fn a_cancelled_call_frees_its_slot_while_its_result_waits() {
 /// The parse waits for room in the outbound buffer, on a blocking thread.
 #[tokio::test]
 async fn a_blocked_handler_sees_the_cancel() {
-    // The document's events are hundreds of times the buffer and the client's
-    // window, so the parse cannot end before the client reads.
+    // The document's events are far more than the buffer and the client's window
+    // hold, so the parse cannot end before the client reads.
     let server = one_slot_server(4 * 1024).await;
     let mut call = open_call(&server, every_anchor(), &anchors(1 << 20)).await;
-    assert!(call.responses.message().await.unwrap().is_some());
+    call.read_a_match().await;
     tokio::time::sleep(Duration::from_millis(500)).await;
     assert_slot_is_taken(&server).await;
 
@@ -219,12 +232,12 @@ async fn a_cancelled_call_with_no_more_matches_frees_its_slot_when_the_chunk_end
     let server = one_slot_server(64 << 20).await;
     let mut options = every_anchor();
     options.rules[0].selector = "video".to_owned();
-    // Several batches of events, then megabytes without a match, in one chunk:
-    // the first event reaches the client while the chunk is being parsed.
-    let mut document = b"<video x=\"1\">".repeat(2_000);
-    document.extend(anchors(8 << 20));
+    // One match with more in it than the server batches, so that its event goes
+    // out while the chunk is being parsed, and then a megabyte without a match.
+    let mut document = format!(r#"<video x="{}"></video>"#, "y".repeat(40 * 1024)).into_bytes();
+    document.extend(b"<a x=\"1\"></a>".repeat(80_000));
     let mut call = open_call(&server, options, &document).await;
-    assert!(call.responses.message().await.unwrap().is_some());
+    call.read_a_match().await;
 
     drop(call);
 

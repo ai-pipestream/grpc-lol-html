@@ -146,8 +146,9 @@ Events wait in a per-stream buffer bounded in bytes; when it is full the parse
 waits for the client, and so does the reading of the upload. A client that takes nothing for the send timeout gets `RESOURCE_EXHAUSTED`,
 its unsent events are discarded, and its stream slot goes back to the pool,
 so 64 clients that never read cannot lock the service out. A client that
-cancels its call does not wait for that timeout: the slot is free as soon as the
-chunk being parsed is done, or at once when no parse is running. Set the buffer
+cancels its call does not wait for that timeout: the slot is free at once when no
+parse is running, and otherwise as soon as the chunks the server has already
+received are parsed. Set the buffer
 below 64 KiB and events go out in DATA frames small enough for some HTTP/2
 clients to treat as a flood.
 
