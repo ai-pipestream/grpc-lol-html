@@ -317,9 +317,9 @@ impl Outbound {
     }
 
     /// Queue an event the driver produces itself: `finished`, or an in-band
-    /// `error`. Never waits and is not charged against the bound,
-    /// because there are at most two of these per call. Returns false if the
-    /// event can no longer be delivered.
+    /// `error`. Never waits and is not charged against the bound, because
+    /// there is at most one of these per call. Returns false if the event can
+    /// no longer be delivered.
     pub fn push(&self, event: pb::extract_response::Event) -> bool {
         self.enqueue(Ok(pb::ExtractResponse { event: Some(event) }))
     }

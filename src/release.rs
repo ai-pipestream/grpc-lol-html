@@ -37,15 +37,23 @@ const RELEASE_AFTER: Duration = Duration::from_millis(20);
 /// The release clock of one call.
 pub struct Releases<'a> {
     outbound: &'a Outbound,
+    /// When a first match that is queued is released next.
     due: Instant,
+    /// Until when `started` waits for a match before it goes out alone.
+    opens: Instant,
+    /// Something went out, so there is no first match left to time.
+    opened: bool,
 }
 
 impl<'a> Releases<'a> {
     /// Start the clock.
     pub fn new(outbound: &'a Outbound) -> Self {
+        let due = Instant::now() + RELEASE_AFTER;
         Self {
             outbound,
-            due: Instant::now() + RELEASE_AFTER,
+            due,
+            opens: due,
+            opened: false,
         }
     }
 
@@ -56,13 +64,13 @@ impl<'a> Releases<'a> {
     ///
     /// Whatever ended `step` instead of a result.
     pub async fn during<T>(&mut self, mut step: JoinHandle<T>) -> Result<T, JoinError> {
-        loop {
+        while !self.opened {
             // Looked at before the step is, or a run of steps that each end
             // sooner than the release is due would never meet it.
             let now = Instant::now();
             if now >= self.due {
                 if self.outbound.release_first() {
-                    return step.await;
+                    break;
                 }
                 self.due = now + RELEASE_AFTER;
             }
@@ -72,6 +80,20 @@ impl<'a> Releases<'a> {
                 () = tokio::time::sleep_until(self.due) => {}
             }
         }
+        self.opened = true;
+        step.await
+    }
+
+    /// Release what is queued because the driver is about to wait for the
+    /// upload. While that is `started` alone it stays, and the time until
+    /// which it does is returned.
+    fn release_before_a_wait(&mut self) -> Option<Instant> {
+        if !self.opened && !self.outbound.release_first() && Instant::now() < self.opens {
+            return Some(self.opens);
+        }
+        self.opened = true;
+        self.outbound.flush();
+        None
     }
 
     /// The next frame of the upload, first releasing queued events to the
@@ -83,7 +105,7 @@ impl<'a> Releases<'a> {
     /// than they are parsed gets one tiny DATA frame each, which h2 takes for
     /// a flood.
     pub async fn next_frame(
-        &self,
+        &mut self,
         inbound: &mut Streaming<pb::ExtractRequest>,
         deadline: Instant,
     ) -> Option<Result<Option<pb::ExtractRequest>, Status>> {
@@ -99,14 +121,18 @@ impl<'a> Releases<'a> {
         {
             return Some(frame);
         }
-        // The first chunk is often just behind the options. It gets until the
-        // release is due, so that `started` can still go out with a match.
-        tokio::select! {
-            biased;
-            frame = next.as_mut() => return Some(frame),
-            () = tokio::time::sleep_until(self.due.min(deadline)) => {}
+        // The first chunk is often just behind the options, so `started` gets
+        // a moment in which it can still go out with a match.
+        while let Some(held_until) = self.release_before_a_wait() {
+            tokio::select! {
+                biased;
+                frame = next.as_mut() => return Some(frame),
+                () = tokio::time::sleep_until(held_until.min(deadline)) => {}
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
         }
-        self.outbound.flush();
         tokio::time::timeout_at(deadline, next).await.ok()
     }
 }
@@ -206,6 +232,46 @@ mod tests {
         assert_eq!(next_now(&mut stream).await, Some(event("first")));
         step(Some(event("second"))).await;
         assert_eq!(next_now(&mut stream).await, None, "one frame only");
+    }
+
+    /// Only `started` alone is held when the driver waits for the upload: a
+    /// match that is queued goes out at once, the first one and later ones.
+    #[tokio::test]
+    async fn a_match_is_not_held_when_the_driver_waits() {
+        let (outbound, mut stream) = channel(1 << 20);
+        let mut releases = Releases::new(&outbound);
+        releases.opens = Instant::now() + Duration::from_secs(60);
+        assert!(outbound.hold(pb::extract_response::Event::Started(
+            pb::ExtractStarted::default()
+        )));
+        assert_eq!(releases.release_before_a_wait(), Some(releases.opens));
+        assert_eq!(next_now(&mut stream).await, None, "started waits");
+
+        for rule_id in ["first", "second"] {
+            outbound
+                .send_blocking(event(rule_id), Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(releases.release_before_a_wait(), None);
+            if rule_id == "first" {
+                assert!(next_now(&mut stream).await.is_some(), "started");
+            }
+            assert_eq!(next_now(&mut stream).await, Some(event(rule_id)));
+        }
+    }
+
+    /// `started` does not wait for a match longer than its moment.
+    #[tokio::test]
+    async fn started_goes_out_alone_after_its_moment() {
+        let (outbound, mut stream) = channel(1 << 20);
+        let mut releases = Releases::new(&outbound);
+        assert!(outbound.hold(pb::extract_response::Event::Started(
+            pb::ExtractStarted::default()
+        )));
+        // A step without a match moves the clock, not the moment.
+        releases.due += Duration::from_secs(60);
+        releases.opens = Instant::now();
+        assert_eq!(releases.release_before_a_wait(), None);
+        assert!(next_now(&mut stream).await.is_some());
     }
 
     /// Whether the stream has an event to hand over now.
