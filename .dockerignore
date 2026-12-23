@@ -6,5 +6,3 @@ bench/target/
 demos/node-client/node_modules/
 .git/
 .github/
-logs/
-run/

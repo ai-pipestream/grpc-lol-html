@@ -11,13 +11,16 @@
 
 use std::path::PathBuf;
 
-use tokio_stream::wrappers::TcpListenerStream;
 use tonic::Code;
-use tonic::transport::{Channel, Endpoint, Server};
+use tonic::transport::{Channel, Endpoint};
 
 use grpc_lol_html::LolHtmlGrpc;
 use grpc_lol_html::proto::v1 as pb;
 use grpc_lol_html::proto::v1::lol_html_service_client::LolHtmlServiceClient;
+
+#[path = "support/calls.rs"]
+mod calls;
+use calls::{anchors, chunk_frame, connect_with_window, every_anchor, options_frame, serve};
 
 /// Directory holding the HTML fixtures.
 fn fixtures() -> PathBuf {
@@ -77,40 +80,6 @@ async fn start_server_with_client_window(
     window: u32,
 ) -> LolHtmlServiceClient<Channel> {
     connect_with_window(serve(service).await, window).await
-}
-
-/// A client on its own connection, with HTTP/2 receive windows of `window`
-/// bytes.
-async fn connect_with_window(
-    addr: std::net::SocketAddr,
-    window: u32,
-) -> LolHtmlServiceClient<Channel> {
-    let channel = Endpoint::from_shared(format!("http://{addr}"))
-        .unwrap()
-        .initial_stream_window_size(window)
-        .initial_connection_window_size(window)
-        .connect()
-        .await
-        .expect("connect to server");
-    LolHtmlServiceClient::new(channel)
-}
-
-/// Serve `service` on an ephemeral localhost port.
-async fn serve(
-    service: pb::lol_html_service_server::LolHtmlServiceServer<LolHtmlGrpc>,
-) -> std::net::SocketAddr {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-        .await
-        .expect("bind ephemeral port");
-    let addr = listener.local_addr().unwrap();
-    tokio::spawn(async move {
-        Server::builder()
-            .add_service(service)
-            .serve_with_incoming(TcpListenerStream::new(listener))
-            .await
-            .expect("server failed");
-    });
-    addr
 }
 
 /// A rule asking for everything, which is what most tests want.
@@ -1874,37 +1843,6 @@ async fn streams_past_the_concurrency_cap_fail_fast() {
 // Clients that stop reading
 // ---------------------------------------------------------------------------
 
-/// The options frame.
-fn options_frame(options: pb::ExtractOptions) -> pb::ExtractRequest {
-    pb::ExtractRequest {
-        frame: Some(pb::extract_request::Frame::Options(options)),
-    }
-}
-
-/// One chunk of document bytes.
-fn chunk_frame(bytes: &[u8]) -> pb::ExtractRequest {
-    pb::ExtractRequest {
-        frame: Some(pb::extract_request::Frame::Chunk(bytes.to_vec())),
-    }
-}
-
-/// `bytes` of `<a x="1">`, repeated: one matched element every nine bytes.
-fn anchors(bytes: usize) -> Vec<u8> {
-    b"<a x=\"1\">".iter().copied().cycle().take(bytes).collect()
-}
-
-/// Options matching every anchor, with its tag and attributes.
-fn every_anchor() -> pb::ExtractOptions {
-    pb::ExtractOptions {
-        rules: vec![pb::ExtractRule {
-            id: "a".to_owned(),
-            selector: "a".to_owned(),
-            captures: vec![pb::Capture::TagName as i32, pb::Capture::Attributes as i32],
-        }],
-        ..Default::default()
-    }
-}
-
 /// A client that uploads the whole document before it reads anything gets a
 /// status it can act on, instead of a hang.
 ///
@@ -2916,15 +2854,12 @@ async fn random_split_points_do_not_change_the_stream() {
         .unwrap();
     for seed in 1..=8 {
         let events = extract_random_splits(&client, &bytes, options.clone(), seed).await;
-        assert_eq!(
-            baseline.len(),
-            events.len(),
-            "event count for split seed {seed}"
-        );
-        for (index, (expected, actual)) in baseline.iter().zip(&events).enumerate() {
-            assert_eq!(
-                expected, actual,
-                "first differing event {index}; split seed {seed}"
+        let longest = baseline.len().max(events.len());
+        if let Some(index) = (0..longest).find(|&i| baseline.get(i) != events.get(i)) {
+            panic!(
+                "split seed {seed}: first differing event {index}:\n  whole {:?}\n  split {:?}",
+                baseline.get(index),
+                events.get(index)
             );
         }
     }

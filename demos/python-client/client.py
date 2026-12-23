@@ -77,6 +77,8 @@ def format_event(response) -> str | None:
         attrs = " ".join(f"{a.name}={quote(a.value)}" for a in e.attributes)
         parts = [
             f"element rule={e.rule_id}",
+            f"match={e.match_ordinal}",
+            f"open={e.open_matches}",
             f"tag={e.tag_name}",
             f"ns={types.Namespace.Name(e.namespace)}",
             f"void={str(not e.can_have_content).lower()}",
@@ -89,6 +91,7 @@ def format_event(response) -> str | None:
         e = response.text
         parts = [
             f"text rule={e.rule_id}",
+            f"match={e.match_ordinal}",
             f"type={types.TextType.Name(e.text_type)}",
             f"last={str(e.last_in_node).lower()}",
             f"value={quote(e.text)}",
@@ -99,7 +102,7 @@ def format_event(response) -> str | None:
     if which == "comment":
         e = response.comment
         tail = span(e)
-        return f"comment rule={e.rule_id} value={quote(e.text)}" + (f" {tail}" if tail else "")
+        return f"comment rule={e.rule_id} match={e.match_ordinal} value={quote(e.text)}" + (f" {tail}" if tail else "")
 
     if which == "doctype":
         e = response.doctype
@@ -111,7 +114,7 @@ def format_event(response) -> str | None:
     if which == "end_tag":
         e = response.end_tag
         tail = span(e)
-        return f"endtag rule={e.rule_id} tag={e.name}" + (f" {tail}" if tail else "")
+        return f"endtag rule={e.rule_id} match={e.match_ordinal} tag={e.name}" + (f" {tail}" if tail else "")
 
     if which == "finished":
         e = response.finished

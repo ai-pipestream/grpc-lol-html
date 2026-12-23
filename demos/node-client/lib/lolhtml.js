@@ -141,6 +141,8 @@ export function formatEvent(response) {
       .join(" ");
     return [
       `element rule=${element.ruleId}`,
+      `match=${element.matchOrdinal}`,
+      `open=${element.openMatches}`,
       `tag=${element.tagName}`,
       `ns=${element.namespace}`,
       `void=${!element.canHaveContent}`,
@@ -151,6 +153,7 @@ export function formatEvent(response) {
   if (text) {
     return [
       `text rule=${text.ruleId}`,
+      `match=${text.matchOrdinal}`,
       `type=${text.textType}`,
       `last=${text.lastInNode}`,
       `value=${quote(text.text)}`,
@@ -158,7 +161,7 @@ export function formatEvent(response) {
     ].filter(Boolean).join(" ");
   }
   if (comment) {
-    return `comment rule=${comment.ruleId} value=${quote(comment.text)}${suffix(span(comment.span))}`;
+    return `comment rule=${comment.ruleId} match=${comment.matchOrdinal} value=${quote(comment.text)}${suffix(span(comment.span))}`;
   }
   if (doctype) {
     return [
@@ -169,7 +172,7 @@ export function formatEvent(response) {
     ].join(" ");
   }
   if (endTag) {
-    return `endtag rule=${endTag.ruleId} tag=${endTag.name}${suffix(span(endTag.span))}`;
+    return `endtag rule=${endTag.ruleId} match=${endTag.matchOrdinal} tag=${endTag.name}${suffix(span(endTag.span))}`;
   }
   if (finished) {
     const counts = Object.keys(finished.matchesByRule).sort()
