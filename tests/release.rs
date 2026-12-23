@@ -17,21 +17,20 @@ use calls::{chunk_frame, connect_with_window, options_frame, serve};
 /// before the parse begins. It must not wait for the end of the document.
 #[tokio::test]
 async fn a_match_does_not_wait_for_the_rest_of_an_uploaded_document() {
-    // Enough to parse for much longer than the release takes.
-    let rest: usize = if cfg!(debug_assertions) {
-        4 << 20
-    } else {
-        64 << 20
-    };
+    // One chunk, small enough to be here right after the options. The rules
+    // make it take much longer to parse than the release takes.
     let mut document = b"<h1>Early</h1>".to_vec();
-    document.extend(b"<b>x</b>".iter().copied().cycle().take(rest));
+    document.extend(b"<br>".repeat(128 << 10));
     let rule = |id: &str, selector: &str| pb::ExtractRule {
         id: id.to_owned(),
         selector: selector.to_owned(),
         captures: vec![pb::Capture::TagName as i32],
     };
+    let slow = if cfg!(debug_assertions) { 40 } else { 255 };
+    let mut rules = vec![rule("h1", "h1")];
+    rules.extend((0..slow).map(|n| rule(&format!("none-{n}"), &format!("br[data-{n}*='x']"))));
     let options = pb::ExtractOptions {
-        rules: vec![rule("h1", "h1"), rule("none", "b.none")],
+        rules,
         ..Default::default()
     };
 
@@ -65,39 +64,45 @@ async fn a_match_does_not_wait_for_the_rest_of_an_uploaded_document() {
 }
 
 /// A client that runs many calls on one connection and reads them one after
-/// another leaves the early batches of the others unread. They must not add
-/// up to what its HTTP/2 library takes for a flood of tiny frames, for which
-/// it closes the connection and every call on it.
+/// another leaves what the others send unread. Early matches must not add up
+/// to what its HTTP/2 library takes for a flood of tiny frames, for which it
+/// closes the connection and every call on it.
 #[tokio::test]
-async fn unread_early_batches_do_not_cost_the_connection() {
+async fn unread_early_matches_do_not_cost_the_connection() {
+    // Small matches make small frames. A match that is large and compresses
+    // well makes them too.
+    let indented = format!("<h1>{}</h1>", "\n  ".repeat(400));
+    for (heading, count) in [("<h1>x</h1>", 1), ("<h1>x</h1>", 8), (&indented, 12)] {
+        read_one_after_another(heading, count).await;
+    }
+}
+
+async fn read_one_after_another(heading: &str, count: usize) {
     // As many as the server runs at once.
     const CALLS: usize = 64;
-    // The matches of a call are less than a full batch, and those of all
-    // calls fit the connection's window, or the calls that are not read yet
-    // would block the one that is.
-    const MATCHES: usize = 16;
     let gap = if cfg!(debug_assertions) {
-        48 << 10
+        768 << 10
     } else {
-        512 << 10
-    };
-    let document = b"<h1>x</h1>"
-        .iter()
-        .copied()
-        .chain(b"<b>x</b>".iter().copied().cycle().take(gap))
+        8 << 20
+    } / count;
+    let document = heading
+        .bytes()
+        .chain(b"<b>x</b>".repeat(gap / 8))
         .collect::<Vec<u8>>()
-        .repeat(MATCHES);
+        .repeat(count);
     let options = pb::ExtractOptions {
         rules: vec![pb::ExtractRule {
             id: "h1".to_owned(),
             selector: "h1".to_owned(),
-            captures: vec![pb::Capture::TagName as i32],
+            captures: vec![pb::Capture::TagName as i32, pb::Capture::Text as i32],
         }],
         ..Default::default()
     };
 
     let addr = serve(LolHtmlGrpc::new().into_service()).await;
-    let client = connect_with_window(addr, 65_535).await;
+    let client = connect_with_window(addr, 65_535)
+        .await
+        .accept_compressed(tonic::codec::CompressionEncoding::Zstd);
     let mut streams = Vec::with_capacity(CALLS);
     for _ in 0..CALLS {
         let frames = [options_frame(options.clone()), chunk_frame(&document)];
@@ -110,18 +115,18 @@ async fn unread_early_batches_do_not_cost_the_connection() {
     }
 
     for (call, mut stream) in streams.into_iter().enumerate() {
-        let (mut matches, mut finished) = (0, false);
+        let (mut elements, mut finished) = (0, false);
         while let Some(response) = stream
             .message()
             .await
-            .unwrap_or_else(|status| panic!("call {call}: {status}"))
+            .unwrap_or_else(|status| panic!("{count} matches, call {call}: {status}"))
         {
             match response.event {
-                Some(Event::Element(_)) => matches += 1,
+                Some(Event::Element(_)) => elements += 1,
                 Some(Event::Finished(_)) => finished = true,
                 _ => {}
             }
         }
-        assert_eq!((matches, finished), (MATCHES, true), "call {call}");
+        assert_eq!((elements, finished), (count, true), "call {call}");
     }
 }

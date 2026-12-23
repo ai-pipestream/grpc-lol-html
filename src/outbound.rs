@@ -105,7 +105,7 @@ pub fn channel(capacity: usize) -> (Outbound, OutboundStream) {
             queued: 0,
             released: 0,
             unreleased: 0,
-            unreleased_len: 0,
+            has_released: false,
             producers: 1,
             ended: false,
             delivered: false,
@@ -239,9 +239,8 @@ struct State {
     released: usize,
     /// Bytes charged since the last release.
     unreleased: usize,
-    /// The encoded size of those events, which is about what they take on
-    /// the wire.
-    unreleased_len: usize,
+    /// Something has been released.
+    has_released: bool,
     /// Live producer handles.
     producers: usize,
     /// A terminal item is queued, so nothing more is accepted.
@@ -294,7 +293,7 @@ impl State {
     fn release(&mut self) -> Option<Waker> {
         self.released = self.queue.len();
         self.unreleased = 0;
-        self.unreleased_len = 0;
+        self.has_released |= self.released > 0;
         if self.released == 0 {
             None
         } else {
@@ -304,8 +303,21 @@ impl State {
 }
 
 impl Outbound {
-    /// Queue an event the driver produces itself: `started`, `finished`, or
-    /// an in-band `error`. Never waits and is not charged against the bound,
+    /// Queue the event that opens the stream, without a release: it goes out
+    /// with the next one. Otherwise like [`push`](Self::push).
+    pub fn hold(&self, event: pb::extract_response::Event) -> bool {
+        let mut state = self.shared.lock();
+        if state.closed || state.ended {
+            return false;
+        }
+        state
+            .queue
+            .push_back(Queued::free(Ok(pb::ExtractResponse { event: Some(event) })));
+        true
+    }
+
+    /// Queue an event the driver produces itself: `finished`, or an in-band
+    /// `error`. Never waits and is not charged against the bound,
     /// because there are at most two of these per call. Returns false if the
     /// event can no longer be delivered.
     pub fn push(&self, event: pb::extract_response::Event) -> bool {
@@ -395,7 +407,6 @@ impl Outbound {
         });
         state.queued += cost;
         state.unreleased += cost;
-        state.unreleased_len += size;
         let waker = if state.unreleased >= self.shared.release_bytes {
             state.release()
         } else {
@@ -411,23 +422,25 @@ impl Outbound {
     /// Release whatever is queued to the response stream, without waiting
     /// for a full batch.
     pub fn flush(&self) {
-        self.flush_at_least(0);
+        let waker = self.shared.lock().release();
+        if let Some(waker) = waker {
+            waker.wake();
+        }
     }
 
-    /// Release what is queued if its encoded events are `least` bytes or
-    /// more, and return how many bytes that released.
-    pub fn flush_at_least(&self, least: usize) -> usize {
+    /// Whether anything has been released yet, which this does itself once
+    /// an event from a content handler is queued.
+    pub fn release_first(&self) -> bool {
         let mut state = self.shared.lock();
-        let len = state.unreleased_len;
-        if len < least {
-            return 0;
+        if state.has_released || state.unreleased == 0 {
+            return state.has_released;
         }
         let waker = state.release();
         drop(state);
         if let Some(waker) = waker {
             waker.wake();
         }
-        len
+        true
     }
 
     /// End the call with `status` now, discarding everything still queued,

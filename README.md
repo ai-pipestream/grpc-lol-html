@@ -270,13 +270,11 @@ to ship. Read on a second thread, or with an async or callback API, the same
 as any bidirectional stream.
 
 Matches are sent in batches of about 32 KiB, and sooner when a batch does not
-fill: when the server waits for more of the upload, and while it parses, about
-every 20 ms. So a page with one match near its start sends it early, also when
-the upload is faster than the parse. While the server parses without waiting,
-a call gets one such batch of less than 1 KiB, and only while at most 24 calls
-run on the server; other matches wait until they add up to 1 KiB. HTTP/2 clients
-close a connection on which too many tiny frames lie unread, and the server
-cannot see what a client has read.
+fill: when the server waits for more of the upload, and the first match about
+20 ms after the call starts or as soon after that as it is found. So a page with
+one match near its start sends it early, also when the upload is faster than the
+parse. `started` comes with the first match, or when the server first waits for
+the upload.
 
 ## Selectors: what compiles and what does not
 
