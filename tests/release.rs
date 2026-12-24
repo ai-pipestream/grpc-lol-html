@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use grpc_lol_html::LolHtmlGrpc;
 use grpc_lol_html::proto::v1 as pb;
+use grpc_lol_html::proto::v1::lol_html_service_client::LolHtmlServiceClient;
 use pb::extract_response::Event;
 
 #[path = "support/calls.rs"]
@@ -15,10 +16,14 @@ use calls::{chunk_frame, connect_with_window, options_frame, serve};
 
 /// The only match is at the start of a long document that is uploaded
 /// before the parse begins. It must not wait for the end of the document.
+///
+/// That is promised only if the server does not have to wait for the upload,
+/// so the client here calls the service without a connection in between: the
+/// chunk is right behind the options however slow the machine is.
 #[tokio::test]
 async fn a_match_does_not_wait_for_the_rest_of_an_uploaded_document() {
-    // One chunk, small enough to be here right after the options. The rules
-    // make it take much longer to parse than the release takes.
+    // The rules make the chunk take much longer to parse than the release
+    // takes.
     let mut document = b"<h1>Early</h1>".to_vec();
     document.extend(b"<br>".repeat(128 << 10));
     let rule = |id: &str, selector: &str| pb::ExtractRule {
@@ -34,8 +39,7 @@ async fn a_match_does_not_wait_for_the_rest_of_an_uploaded_document() {
         ..Default::default()
     };
 
-    let addr = serve(LolHtmlGrpc::new().into_service()).await;
-    let mut client = connect_with_window(addr, 1 << 20).await;
+    let mut client = LolHtmlServiceClient::new(LolHtmlGrpc::new().into_service());
     let frames = [options_frame(options), chunk_frame(&document)];
     let mut stream = client
         .extract(tokio_stream::iter(frames))

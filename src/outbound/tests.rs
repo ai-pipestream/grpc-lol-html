@@ -88,23 +88,27 @@ async fn a_full_queue_holds_the_producer_until_the_stream_takes_an_event() {
     tx.send_blocking(event.clone(), Duration::from_secs(5))
         .unwrap();
 
-    let producer = std::thread::spawn(move || {
-        let started = Instant::now();
-        tx.send_blocking(event, Duration::from_secs(5)).unwrap();
-        started.elapsed()
+    let shared = Arc::clone(&tx.shared);
+    let producer = std::thread::spawn({
+        let event = event.clone();
+        move || tx.send_blocking(event, Duration::from_secs(5))
     });
-
+    while !shared.lock().producer_waiting {
+        assert!(!producer.is_finished(), "the queue has no room for it");
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    // It keeps waiting, not just until its first look at the queue.
     tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!producer.is_finished(), "nothing has made room yet");
+    assert_eq!(shared.lock().queued, charge(&event));
+
     assert_eq!(body(rx.next().await), "x");
     // Only reachable once the second send found room.
     assert_eq!(body(rx.next().await), "x");
-    let waited = tokio::task::spawn_blocking(move || producer.join().unwrap())
+    let sent = tokio::task::spawn_blocking(move || producer.join().unwrap())
         .await
         .unwrap();
-    assert!(
-        waited >= Duration::from_millis(80),
-        "the second event should have waited for room, waited {waited:?}"
-    );
+    assert_eq!(sent, Ok(()));
 }
 
 /// An abort frees what the stream has taken but not handed over as well
@@ -151,45 +155,42 @@ fn a_producer_facing_a_stream_nobody_reads_gives_up_after_the_timeout() {
 /// The wait allows for the last event taken to be read at the slowest
 /// rate a client is held to, so a large event the client is still reading
 /// is not mistaken for a client that has stopped.
+///
+/// The reading time counts from when the event is handed over, so the clock
+/// starts right before that. A clock started on the thread that waits would
+/// miss however long that thread took to get going.
 #[tokio::test]
 async fn a_large_event_in_flight_extends_the_wait_by_its_reading_time() {
     let large = text(&"l".repeat(16 * 1024));
+    let timeout = Duration::from_millis(50);
     let reading = Duration::from_nanos(reading_nanos(large.encoded_len() as u64));
     assert!(reading >= Duration::from_millis(250));
 
     let (tx, mut rx) = channel(charge(&large));
     tx.send_blocking(large, Duration::from_secs(5)).unwrap();
     tx.flush();
+    let started = Instant::now();
     assert_eq!(body(rx.next().await).len(), 16 * 1024);
 
     // The stream has handed the large event over and takes nothing more,
     // as it would while the client reads it.
     let small = text("s");
-    let (sent, waited) = tokio::task::spawn_blocking(move || {
-        let started = Instant::now();
-        let sent = tx.send_blocking(small, Duration::from_millis(50));
-        (sent, started.elapsed())
-    })
-    .await
-    .unwrap();
+    let sent = tokio::task::spawn_blocking(move || tx.send_blocking(small, timeout))
+        .await
+        .unwrap();
+    let waited = started.elapsed();
     assert!(matches!(sent, Err(SendError::Stalled { .. })));
-    assert!(waited >= reading, "gave up after {waited:?}");
+    assert!(waited >= reading + timeout, "gave up after {waited:?}");
 
     let (tx, mut rx) = channel(1 << 20);
     tx.send_blocking(text(&"l".repeat(16 * 1024)), Duration::from_secs(5))
         .unwrap();
     assert!(tx.push(finished()));
+    let started = Instant::now();
     assert_eq!(body(rx.next().await).len(), 16 * 1024);
-    let started = std::time::Instant::now();
-    assert_eq!(
-        tx.delivered(Duration::from_millis(50)).await,
-        Delivery::Stalled
-    );
-    assert!(
-        started.elapsed() >= reading,
-        "gave up after {:?}",
-        started.elapsed()
-    );
+    assert_eq!(tx.delivered(timeout).await, Delivery::Stalled);
+    let waited = started.elapsed();
+    assert!(waited >= reading + timeout, "gave up after {waited:?}");
 }
 
 /// A client that goes away releases a waiting producer at once rather
