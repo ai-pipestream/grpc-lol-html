@@ -48,6 +48,7 @@ fn an_unusable_setting_stops_the_server_at_startup() {
         ("GRPC_LOL_HTML_OUTBOUND_BUFFER_BYTES", "-1"),
         ("GRPC_LOL_HTML_MAX_CONCURRENT_STREAMS", "0"),
         ("GRPC_LOL_HTML_WORKERS", "0"),
+        ("GRPC_LOL_HTML_METRICS_INTERVAL_SECS", "0"),
         ("GRPC_LOL_HTML_WINDOW_BYTES", "4294967296"),
     ] {
         let (succeeded, stderr) = startup_error(name, value)

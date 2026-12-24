@@ -33,6 +33,8 @@
 //!   `Extract` streams, and one of the same size on `ValidateSelectors` and
 //!   `GetServiceInfo` calls together; calls past the cap fail fast with
 //!   `RESOURCE_EXHAUSTED` (default: 64).
+//! - `GRPC_LOL_HTML_METRICS_INTERVAL_SECS` — how often the process counters
+//!   are logged, see [`grpc_lol_html::metrics`] (default: 60).
 //!
 //! Logging goes through `tracing`: `RUST_LOG` selects the filter
 //! (default `info`). The line at startup has the sum of the configured
@@ -43,12 +45,14 @@
 //! of 512 threads sits well above the default stream cap, so it is left
 //! alone; raise it only alongside a stream cap in the hundreds.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tonic::transport::Server;
 
 use grpc_lol_html::LolHtmlGrpc;
 use grpc_lol_html::limits::CallLimits;
+use grpc_lol_html::metrics::{self, Metrics};
 use grpc_lol_html::proto::v1 as pb;
 
 /// The per-event allocation rate here is high — several heap objects per
@@ -83,6 +87,9 @@ const DEFAULT_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
 /// The largest request the health and reflection services take. Theirs hold a
 /// name, and nothing counts or times these calls.
 const SMALL_MESSAGE_BYTES: usize = 16 * 1024;
+
+/// Seconds between two lines with the process counters.
+const DEFAULT_METRICS_INTERVAL_SECS: usize = 60;
 
 /// The largest window HTTP/2 allows.
 const MAX_WINDOW_BYTES: u32 = (1 << 31) - 1;
@@ -173,7 +180,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         grpc_lol_html::service::DEFAULT_MAX_CONCURRENT_STREAMS,
     )?;
 
+    let metrics = Arc::new(Metrics::default());
+    let metrics_interval = env_usize(
+        "GRPC_LOL_HTML_METRICS_INTERVAL_SECS",
+        DEFAULT_METRICS_INTERVAL_SECS,
+    )?;
+
     let grpc = LolHtmlGrpc::new()
+        .with_metrics(Arc::clone(&metrics))
         .with_max_chunk_bytes(limits.chunk)
         .with_idle_timeout(Duration::from_millis(env_usize(
             "GRPC_LOL_HTML_IDLE_TIMEOUT_MS",
@@ -214,6 +228,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         configured_limits_bytes = limits.total(streams),
         "grpc-lol-html listening"
     );
+    metrics::spawn_reporter(&metrics, Duration::from_secs(metrics_interval as u64));
     Server::builder()
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(60)))

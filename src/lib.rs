@@ -30,10 +30,12 @@ pub mod errors;
 pub mod gate;
 pub mod held;
 pub mod limits;
+pub mod metrics;
 pub mod outbound;
 pub mod proto;
 pub mod release;
 pub mod rules;
 pub mod service;
+mod sink;
 
 pub use service::LolHtmlGrpc;
