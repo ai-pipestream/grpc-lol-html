@@ -1,6 +1,9 @@
 name: Typos Check
 on:
+  push:
+    branches: [develop]
   pull_request:
+    branches: [master]
   workflow_dispatch:
 
 jobs:
