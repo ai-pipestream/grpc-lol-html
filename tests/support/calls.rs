@@ -6,7 +6,6 @@
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Channel, Endpoint, Server};
 
-use grpc_lol_html::LolHtmlGrpc;
 use grpc_lol_html::proto::v1 as pb;
 use grpc_lol_html::proto::v1::lol_html_service_client::LolHtmlServiceClient;
 
@@ -27,9 +26,7 @@ pub async fn connect_with_window(
 }
 
 /// Serve `service` on an ephemeral localhost port.
-pub async fn serve(
-    service: pb::lol_html_service_server::LolHtmlServiceServer<LolHtmlGrpc>,
-) -> std::net::SocketAddr {
+pub async fn serve(service: grpc_lol_html::gate::Gate) -> std::net::SocketAddr {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind ephemeral port");

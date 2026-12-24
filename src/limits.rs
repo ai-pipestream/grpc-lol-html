@@ -20,15 +20,18 @@ const LARGEST_OPTIONS_BYTES: usize = MAX_RULES * (MAX_RULE_ID_BYTES + MAX_SELECT
 /// against a hostile length prefix. Setting them equal would make the
 /// backstop fire first for every ordinary overshoot, and the caller would get
 /// `OutOfRange` and a sentence about decoded message lengths instead of the
-/// one telling them what to do. The options frame and `ValidateSelectors`
-/// have the same limit, so a small cap does not make it smaller than those
-/// may be.
+/// one telling them what to do. The options frame has the same limit, so a
+/// small cap does not make it smaller than that may be.
 #[must_use]
 pub fn message_limit(max_chunk_bytes: usize) -> usize {
     max_chunk_bytes
         .max(LARGEST_OPTIONS_BYTES)
         .saturating_add(MESSAGE_ALLOWANCE_BYTES)
 }
+
+/// The transport's limit on the message of a unary call. The largest is the
+/// rule set of `ValidateSelectors`, which may be as large as in `Extract`.
+pub const UNARY_MESSAGE_LIMIT: usize = LARGEST_OPTIONS_BYTES + MESSAGE_ALLOWANCE_BYTES;
 
 /// The limits one `Extract` call has, in bytes.
 #[derive(Clone, Copy, Debug)]
@@ -51,7 +54,8 @@ impl CallLimits {
     /// and once for the text beside it. It is not a maximum. It leaves out
     /// what the transport keeps of the responses, events that take more
     /// memory than their bytes or than the whole buffer, and calls other than
-    /// `Extract`.
+    /// `Extract`, which are as many as the streams at most and hold up to
+    /// [`UNARY_MESSAGE_LIMIT`] each, as received and as decoded.
     #[must_use]
     pub fn total(&self, streams: usize) -> usize {
         self.window

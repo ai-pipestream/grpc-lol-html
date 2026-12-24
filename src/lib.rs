@@ -27,6 +27,8 @@
 pub mod charset;
 pub mod convert;
 pub mod errors;
+pub mod gate;
+pub mod held;
 pub mod limits;
 pub mod outbound;
 pub mod proto;

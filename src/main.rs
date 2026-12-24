@@ -16,7 +16,8 @@
 //!   window (default: 4 MiB).
 //! - `GRPC_LOL_HTML_IDLE_TIMEOUT_MS` — how long an open `Extract` stream may
 //!   go without an inbound chunk carrying document bytes, or wait for its
-//!   options frame, before the server ends it (default: 60000).
+//!   options frame, before the server ends it, and how long the message of
+//!   any other call may take to arrive (default: 60000).
 //! - `GRPC_LOL_HTML_UPLOAD_TIMEOUT_MS` — how long an `Extract` stream's whole
 //!   upload may take before the server ends it (default: 600000).
 //! - `GRPC_LOL_HTML_SEND_TIMEOUT_MS` — how long an open `Extract` stream may
@@ -28,8 +29,8 @@
 //!   may ask for in `MemoryLimits.max_bytes`; larger requests get the
 //!   ceiling (default: 64 MiB).
 //! - `GRPC_LOL_HTML_MAX_CONCURRENT_STREAMS` — cap on simultaneously open
-//!   `Extract` streams; calls past the cap fail fast with
-//!   `RESOURCE_EXHAUSTED` (default: 64).
+//!   `Extract` streams, and one of the same size on other calls; calls past
+//!   the cap fail fast with `RESOURCE_EXHAUSTED` (default: 64).
 //!
 //! Logging goes through `tracing`: `RUST_LOG` selects the filter
 //! (default `info`). The line at startup has the sum of the configured
@@ -76,6 +77,10 @@ const FILE_DESCRIPTOR_SET: &[u8] = include_bytes!("gen/file_descriptor_set.binpb
 /// of megabytes a workbook can reach, so this is sized to keep an upload off
 /// the one-window-per-round-trip floor rather than to absorb a bulk transfer.
 const DEFAULT_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
+
+/// The largest request the health and reflection services take. Theirs hold a
+/// name, and nothing counts or times these calls.
+const SMALL_MESSAGE_BYTES: usize = 16 * 1024;
 
 /// The largest window HTTP/2 allows.
 const MAX_WINDOW_BYTES: u32 = (1 << 31) - 1;
@@ -189,11 +194,13 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
     // live server instead of shipping the .proto files around.
     let reflection = tonic_reflection::server::Builder::configure()
         .register_encoded_file_descriptor_set(FILE_DESCRIPTOR_SET)
-        .build_v1()?;
+        .build_v1()?
+        .max_decoding_message_size(SMALL_MESSAGE_BYTES);
 
     // The standard health service, so an orchestrator can probe the process
     // over gRPC instead of guessing at the port.
     let (health_reporter, health) = tonic_health::server::health_reporter();
+    let health = health.max_decoding_message_size(SMALL_MESSAGE_BYTES);
     health_reporter
         .set_serving::<pb::lol_html_service_server::LolHtmlServiceServer<LolHtmlGrpc>>()
         .await;

@@ -44,6 +44,11 @@
 //! client that never reads can keep open for as long as it likes, long after
 //! the call's stream slot has gone to somebody else.
 //!
+//! What is encoded already is no longer here but in the response body, which
+//! holds what the client has no room for ([`crate::held`]). The abort frees
+//! that too, and the result counts as delivered only once the body has passed
+//! on the last of it.
+//!
 //! # Never OK without a result
 //!
 //! The stream ends cleanly only after it has handed over a `finished` or
@@ -55,7 +60,7 @@ use std::collections::VecDeque;
 use std::mem::size_of;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, Weak};
 use std::task::{Context, Poll, Waker};
 use std::time::{Duration, Instant};
 
@@ -64,6 +69,7 @@ use tokio::sync::Notify;
 use tokio_stream::Stream;
 use tonic::Status;
 
+use crate::held::Held;
 use crate::proto::v1 as pb;
 
 /// One entry of the response stream.
@@ -110,6 +116,8 @@ pub fn channel(capacity: usize) -> (Outbound, OutboundStream) {
             ended: false,
             delivered: false,
             closed: false,
+            held: None,
+            taken_failure: None,
             producer_waiting: false,
             driver_waiting: false,
             waker: None,
@@ -155,6 +163,36 @@ pub enum Delivery {
     /// The client took nothing for the whole send timeout, counted from when
     /// it could have read what it took at [`MIN_READ_RATE`].
     Stalled,
+}
+
+/// The queue as the response body sees it, which knows better than the stream
+/// what reaches the client: see [`crate::held`].
+#[derive(Clone)]
+pub struct Source {
+    shared: Arc<Shared>,
+}
+
+impl Source {
+    /// From now on the body says when the result is delivered and when the
+    /// response is gone, and an abort cuts the body.
+    pub fn attach(&self, held: Weak<Held>) {
+        self.shared.lock().held = Some(held);
+    }
+
+    /// The transport took `size` encoded bytes.
+    pub fn took(&self, size: u64) {
+        self.shared.hand_over(size);
+    }
+
+    /// The transport took the last of the response.
+    pub fn delivered(&self) {
+        self.shared.delivered();
+    }
+
+    /// The response is gone.
+    pub fn closed(&self) {
+        self.shared.close();
+    }
 }
 
 /// Producer handle: the driver holds one and every content handler a clone.
@@ -249,6 +287,11 @@ struct State {
     delivered: bool,
     /// The stream is gone, so nothing will be read again.
     closed: bool,
+    /// The response body, once there is one. It is what is delivered or
+    /// closed then, not the stream, which it encodes ahead of the client.
+    held: Option<Weak<Held>>,
+    /// The status the stream has taken, if the call ended with one.
+    taken_failure: Option<Status>,
     /// A producer is blocked waiting for room.
     producer_waiting: bool,
     /// The driver is waiting for delivery.
@@ -285,6 +328,43 @@ impl Shared {
         self.read_by.fetch_max(read, Ordering::Relaxed);
         self.taken.fetch_add(1, Ordering::Release);
     }
+
+    /// The client's side has the terminal item.
+    fn delivered(&self) {
+        let mut state = self.lock();
+        state.delivered = true;
+        let driver_waiting = state.driver_waiting;
+        drop(state);
+        if driver_waiting {
+            self.progress.notify_one();
+        }
+    }
+
+    /// Nothing will be read again: free everything and stop everyone.
+    fn close(&self) {
+        let mut batch = self.lock_batch();
+        let mut state = self.lock();
+        state.closed = true;
+        let discarded = (
+            std::mem::take(&mut state.queue),
+            std::mem::take(&mut batch.items),
+        );
+        batch.bytes = 0;
+        state.queued = 0;
+        state.released = 0;
+        let producer_waiting = std::mem::take(&mut state.producer_waiting);
+        let driver_waiting = state.driver_waiting;
+        drop(state);
+        drop(batch);
+
+        drop(discarded);
+        if producer_waiting {
+            self.room.notify_all();
+        }
+        if driver_waiting {
+            self.progress.notify_one();
+        }
+    }
 }
 
 impl State {
@@ -303,6 +383,13 @@ impl State {
 }
 
 impl Outbound {
+    /// The queue as the response body sees it.
+    pub fn source(&self) -> Source {
+        Source {
+            shared: Arc::clone(&self.shared),
+        }
+    }
+
     /// Queue the event that opens the stream, without a release: it goes out
     /// with the next one. Otherwise like [`push`](Self::push).
     pub fn hold(&self, event: pb::extract_response::Event) -> bool {
@@ -444,7 +531,8 @@ impl Outbound {
     }
 
     /// End the call with `status` now, discarding everything still queued,
-    /// including what the stream has taken but not yet handed over.
+    /// including what the stream has taken but not yet handed over, and what
+    /// is encoded but not yet with the transport.
     ///
     /// A failure that is already queued, a status or an in-band `error`
     /// event, is kept rather than replaced, because it is the more specific
@@ -464,7 +552,10 @@ impl Outbound {
         } else if batch.items.back().is_some_and(|q| is_failure(&q.item)) {
             batch.items.pop_back()
         } else {
-            None
+            state
+                .taken_failure
+                .take()
+                .map(|status| Queued::free(Err(status)))
         };
         let discarded = (
             std::mem::take(&mut state.queue),
@@ -472,11 +563,15 @@ impl Outbound {
         );
         batch.bytes = 0;
         state.queued = 0;
-        state
-            .queue
-            .push_back(kept.unwrap_or_else(|| Queued::free(Err(status))));
         state.ended = true;
-        let waker = state.release();
+        let held = state.held.clone();
+        let last = kept.map_or_else(|| Err(status.clone()), |kept| kept.item);
+        let waker = if held.is_none() {
+            state.queue.push_back(Queued::free(last.clone()));
+            state.release()
+        } else {
+            None
+        };
         let producer_waiting = std::mem::take(&mut state.producer_waiting);
         drop(state);
         drop(batch);
@@ -488,6 +583,12 @@ impl Outbound {
         }
         if let Some(waker) = waker {
             waker.wake();
+        }
+        if let Some(held) = held.and_then(|held| held.upgrade()) {
+            match &last {
+                Ok(event) => held.cut(Some(event), &status),
+                Err(status) => held.cut(None, status),
+            }
         }
     }
 
@@ -660,11 +761,11 @@ impl Stream for OutboundStream {
         if is_terminal(&item) {
             this.done = true;
             let mut state = this.shared.lock();
-            state.delivered = true;
-            let driver_waiting = state.driver_waiting;
+            let held = state.held.is_some();
+            state.taken_failure = item.as_ref().err().cloned();
             drop(state);
-            if driver_waiting {
-                this.shared.progress.notify_one();
+            if !held {
+                this.shared.delivered();
             }
         }
         Poll::Ready(Some(item))
@@ -673,27 +774,10 @@ impl Stream for OutboundStream {
 
 impl Drop for OutboundStream {
     fn drop(&mut self) {
-        let mut batch = self.shared.lock_batch();
-        let mut state = self.shared.lock();
-        state.closed = true;
-        let discarded = (
-            std::mem::take(&mut state.queue),
-            std::mem::take(&mut batch.items),
-        );
-        batch.bytes = 0;
-        state.queued = 0;
-        state.released = 0;
-        let producer_waiting = std::mem::take(&mut state.producer_waiting);
-        let driver_waiting = state.driver_waiting;
-        drop(state);
-        drop(batch);
-
-        drop(discarded);
-        if producer_waiting {
-            self.shared.room.notify_all();
-        }
-        if driver_waiting {
-            self.shared.progress.notify_one();
+        // The body drops the stream when it is cut, and is still owed to the
+        // client then.
+        if self.shared.lock().held.is_none() {
+            self.shared.close();
         }
     }
 }
