@@ -36,10 +36,8 @@
 //! duration on a per-stream `extract` span.
 
 use std::collections::HashMap;
-use std::future::Future;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
-use std::task::Poll;
 use std::time::{Duration, Instant};
 
 use lol_html::errors::RewritingError;
@@ -53,6 +51,7 @@ use tracing::Instrument;
 use crate::errors::HandlerStop;
 use crate::outbound::{self, Delivery, Outbound, OutboundStream, SendError};
 use crate::proto::v1 as pb;
+use crate::release::Releases;
 use crate::rules::{CompiledOptions, CompiledRule};
 use crate::{charset, convert, errors, rules};
 
@@ -471,11 +470,13 @@ async fn drive(
         rule_count: u32::try_from(compiled.rules.len()).unwrap_or(u32::MAX),
         max_memory_bytes: compiled.max_memory_bytes as u64,
     });
-    if !outbound.push(started) {
+    // It goes out with the first release, not in a frame of its own.
+    if !outbound.hold(started) {
         return Ending::Gone;
     }
 
     let mut bytes_parsed = 0u64;
+    let mut releases = Releases::new(outbound);
 
     // An open stream whose client has gone quiet still holds a task and a
     // parser, so silence is bounded. The idle deadline moves on only with a
@@ -487,7 +488,7 @@ async fn drive(
 
     loop {
         let deadline = idle_deadline.min(upload_deadline);
-        let frame = match next_frame(inbound, outbound, deadline).await {
+        let frame = match releases.next_frame(inbound, deadline).await {
             Some(Ok(Some(request))) => request.frame,
             Some(Ok(None)) => break,
             // The client's own stream failed. There is no useful in-band
@@ -556,7 +557,7 @@ async fn drive(
         // parse produces: the handlers wait in here for room in the outbound
         // queue. Neither belongs on an async worker.
         let size = chunk.len() as u64;
-        let (returned, tracked, written) = match tokio::task::spawn_blocking(move || {
+        let step = tokio::task::spawn_blocking(move || {
             let written = rewriter.write(&chunk);
             // Only a chunk the rewriter took is part of what was parsed, and
             // only after it is the charset its `<meta>` declared known.
@@ -564,9 +565,8 @@ async fn drive(
                 charset.feed(&chunk);
             }
             (rewriter, charset, written)
-        })
-        .await
-        {
+        });
+        let (returned, tracked, written) = match releases.during(step).await {
             Ok(parsed) => parsed,
             Err(err) => {
                 parse_task_failed(outbound, &err);
@@ -646,34 +646,6 @@ async fn drive(
         "stream finished"
     );
     Ending::Complete
-}
-
-/// The next frame of the upload, first releasing queued events to the client
-/// if that frame is not already here, or `None` once `deadline` has passed.
-///
-/// Events are released when the driver is about to wait, not after every
-/// chunk. Released per chunk, a client that uploads small chunks faster than
-/// they are parsed gets one tiny DATA frame each, and h2 (0.4.18 onward)
-/// treats a pile of unread tiny frames as a flood and closes the connection.
-/// Waiting is the moment nothing more is coming soon, so this costs no
-/// latency: a match still reaches the client before the rest of the upload.
-async fn next_frame(
-    inbound: &mut Streaming<pb::ExtractRequest>,
-    outbound: &Outbound,
-    deadline: tokio::time::Instant,
-) -> Option<Result<Option<pb::ExtractRequest>, Status>> {
-    // Checked before a frame that is already here is taken too, or a client
-    // sending empty frames as fast as they are read would never meet it.
-    if tokio::time::Instant::now() >= deadline {
-        return None;
-    }
-    let mut next = std::pin::pin!(inbound.message());
-    if let Poll::Ready(frame) = std::future::poll_fn(|cx| Poll::Ready(next.as_mut().poll(cx))).await
-    {
-        return Some(frame);
-    }
-    outbound.flush();
-    tokio::time::timeout_at(deadline, next).await.ok()
 }
 
 /// The ending for a parse one of the server's own handlers stopped because

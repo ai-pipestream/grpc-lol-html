@@ -79,8 +79,8 @@ type Item = Result<pb::ExtractResponse, Status>;
 /// and h2 (0.4.18 onward) treats a pile of unread tiny frames as a flood and
 /// closes the connection. Batches of about this much are roughly what tonic
 /// gathers into one frame anyway, and the driver [flushes](Outbound::flush)
-/// whenever it is about to wait for the client's next chunk, so nothing waits
-/// on a batch that is not coming.
+/// on time and whenever it is about to wait for the client's next chunk (see
+/// [`crate::release`]), so nothing waits on a batch that is not coming.
 const RELEASE_BYTES: usize = 32 * 1024;
 
 /// The slowest a client may read one event without being taken for one that
@@ -105,6 +105,7 @@ pub fn channel(capacity: usize) -> (Outbound, OutboundStream) {
             queued: 0,
             released: 0,
             unreleased: 0,
+            has_released: false,
             producers: 1,
             ended: false,
             delivered: false,
@@ -236,8 +237,10 @@ struct State {
     queued: usize,
     /// How many events at the front of `queue` the stream may take.
     released: usize,
-    /// Bytes queued since the last release.
+    /// Bytes charged since the last release.
     unreleased: usize,
+    /// Something has been released.
+    has_released: bool,
     /// Live producer handles.
     producers: usize,
     /// A terminal item is queued, so nothing more is accepted.
@@ -290,6 +293,7 @@ impl State {
     fn release(&mut self) -> Option<Waker> {
         self.released = self.queue.len();
         self.unreleased = 0;
+        self.has_released |= self.released > 0;
         if self.released == 0 {
             None
         } else {
@@ -299,10 +303,23 @@ impl State {
 }
 
 impl Outbound {
-    /// Queue an event the driver produces itself: `started`, `finished`, or
-    /// an in-band `error`. Never waits and is not charged against the bound,
-    /// because there are at most two of these per call. Returns false if the
-    /// event can no longer be delivered.
+    /// Queue the event that opens the stream, without a release: it goes out
+    /// with the next one. Otherwise like [`push`](Self::push).
+    pub fn hold(&self, event: pb::extract_response::Event) -> bool {
+        let mut state = self.shared.lock();
+        if state.closed || state.ended {
+            return false;
+        }
+        state
+            .queue
+            .push_back(Queued::free(Ok(pb::ExtractResponse { event: Some(event) })));
+        true
+    }
+
+    /// Queue an event the driver produces itself: `finished`, or an in-band
+    /// `error`. Never waits and is not charged against the bound, because
+    /// there is at most one of these per call. Returns false if the event can
+    /// no longer be delivered.
     pub fn push(&self, event: pb::extract_response::Event) -> bool {
         self.enqueue(Ok(pb::ExtractResponse { event: Some(event) }))
     }
@@ -409,6 +426,21 @@ impl Outbound {
         if let Some(waker) = waker {
             waker.wake();
         }
+    }
+
+    /// Whether anything has been released yet, which this does itself once
+    /// an event from a content handler is queued.
+    pub fn release_first(&self) -> bool {
+        let mut state = self.shared.lock();
+        if state.has_released || state.unreleased == 0 {
+            return state.has_released;
+        }
+        let waker = state.release();
+        drop(state);
+        if let Some(waker) = waker {
+            waker.wake();
+        }
+        true
     }
 
     /// End the call with `status` now, discarding everything still queued,
@@ -721,368 +753,4 @@ fn cost(response: &pb::ExtractResponse, encoded_len: usize) -> usize {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    use tokio_stream::StreamExt;
-
-    fn text(body: &str) -> pb::ExtractResponse {
-        pb::ExtractResponse {
-            event: Some(pb::extract_response::Event::Text(pb::TextNode {
-                rule_id: "r".to_owned(),
-                text: body.to_owned(),
-                ..Default::default()
-            })),
-        }
-    }
-
-    /// What `event` is charged against the bound.
-    fn charge(event: &pb::ExtractResponse) -> usize {
-        cost(event, event.encoded_len())
-    }
-
-    fn finished() -> pb::extract_response::Event {
-        pb::extract_response::Event::Finished(pb::ExtractFinished::default())
-    }
-
-    fn body(item: Option<Item>) -> String {
-        match item {
-            Some(Ok(pb::ExtractResponse {
-                event: Some(pb::extract_response::Event::Text(node)),
-            })) => node.text,
-            other => panic!("expected a text event, got {other:?}"),
-        }
-    }
-
-    /// Events come out in the order they went in, and the stream ends right
-    /// after the terminal event rather than waiting for its producers.
-    #[tokio::test]
-    async fn events_come_out_in_order_and_the_stream_ends_after_the_result() {
-        let (tx, mut rx) = channel(1 << 20);
-        tx.send_blocking(text("one"), Duration::from_secs(1))
-            .unwrap();
-        tx.send_blocking(text("two"), Duration::from_secs(1))
-            .unwrap();
-        assert!(tx.push(finished()));
-
-        assert_eq!(body(rx.next().await), "one");
-        assert_eq!(body(rx.next().await), "two");
-        assert!(matches!(
-            rx.next().await,
-            Some(Ok(pb::ExtractResponse {
-                event: Some(pb::extract_response::Event::Finished(_))
-            }))
-        ));
-        assert!(rx.next().await.is_none(), "nothing follows the result");
-        assert!(
-            !tx.push(finished()),
-            "a second result is refused rather than queued"
-        );
-    }
-
-    /// Handler events reach the stream in released batches, never one at a
-    /// time as they are queued: a stream that could see every event the
-    /// moment it lands would chase the parse and send a frame per event.
-    #[tokio::test]
-    async fn events_wait_for_a_release_rather_than_trickling_out() {
-        let (tx, mut rx) = channel(1 << 20);
-        tx.send_blocking(text("held"), Duration::from_secs(1))
-            .unwrap();
-
-        let early = tokio::time::timeout(Duration::from_millis(50), rx.next()).await;
-        assert!(early.is_err(), "an unreleased event must not come out yet");
-
-        tx.flush();
-        assert_eq!(body(rx.next().await), "held");
-
-        // A full batch releases itself without a flush.
-        let filler = "z".repeat(RELEASE_BYTES);
-        tx.send_blocking(text(&filler), Duration::from_secs(1))
-            .unwrap();
-        assert_eq!(body(rx.next().await), filler);
-    }
-
-    /// A full queue holds the producer until the stream takes something.
-    #[tokio::test]
-    async fn a_full_queue_holds_the_producer_until_the_stream_takes_an_event() {
-        let event = text("x");
-        let (tx, mut rx) = channel(charge(&event));
-        tx.send_blocking(event.clone(), Duration::from_secs(5))
-            .unwrap();
-
-        let producer = std::thread::spawn(move || {
-            let started = Instant::now();
-            tx.send_blocking(event, Duration::from_secs(5)).unwrap();
-            started.elapsed()
-        });
-
-        tokio::time::sleep(Duration::from_millis(100)).await;
-        assert_eq!(body(rx.next().await), "x");
-        // Only reachable once the second send found room.
-        assert_eq!(body(rx.next().await), "x");
-        let waited = tokio::task::spawn_blocking(move || producer.join().unwrap())
-            .await
-            .unwrap();
-        assert!(
-            waited >= Duration::from_millis(80),
-            "the second event should have waited for room, waited {waited:?}"
-        );
-    }
-
-    /// An abort frees what the stream has taken but not handed over as well
-    /// as what is still queued, so nothing is left for a client that may
-    /// never read again.
-    #[tokio::test]
-    async fn an_abort_frees_a_batch_the_stream_has_already_taken() {
-        let (tx, mut rx) = channel(1 << 20);
-        for _ in 0..10 {
-            tx.send_blocking(text("taken"), Duration::from_secs(1))
-                .unwrap();
-        }
-        tx.flush();
-        assert_eq!(body(rx.next().await), "taken");
-        assert!(tx.queued_bytes() > 0, "the rest of the batch is still held");
-
-        tx.abort(Status::resource_exhausted("not reading"));
-        assert_eq!(tx.queued_bytes(), 0);
-        let status = rx.next().await.unwrap().unwrap_err();
-        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
-    }
-
-    /// Nobody reading means the wait gives up, and says how much was waiting.
-    #[test]
-    fn a_producer_facing_a_stream_nobody_reads_gives_up_after_the_timeout() {
-        let event = text("x");
-        let (tx, _rx) = channel(charge(&event));
-        tx.send_blocking(event.clone(), Duration::from_secs(5))
-            .unwrap();
-
-        let started = Instant::now();
-        let err = tx
-            .send_blocking(event.clone(), Duration::from_millis(100))
-            .unwrap_err();
-        assert_eq!(
-            err,
-            SendError::Stalled {
-                queued_bytes: charge(&event)
-            }
-        );
-        assert!(started.elapsed() >= Duration::from_millis(100));
-    }
-
-    /// The wait allows for the last event taken to be read at the slowest
-    /// rate a client is held to, so a large event the client is still reading
-    /// is not mistaken for a client that has stopped.
-    #[tokio::test]
-    async fn a_large_event_in_flight_extends_the_wait_by_its_reading_time() {
-        let large = text(&"l".repeat(16 * 1024));
-        let reading = Duration::from_nanos(reading_nanos(large.encoded_len() as u64));
-        assert!(reading >= Duration::from_millis(250));
-
-        let (tx, mut rx) = channel(charge(&large));
-        tx.send_blocking(large, Duration::from_secs(5)).unwrap();
-        tx.flush();
-        assert_eq!(body(rx.next().await).len(), 16 * 1024);
-
-        // The stream has handed the large event over and takes nothing more,
-        // as it would while the client reads it.
-        let small = text("s");
-        let (sent, waited) = tokio::task::spawn_blocking(move || {
-            let started = Instant::now();
-            let sent = tx.send_blocking(small, Duration::from_millis(50));
-            (sent, started.elapsed())
-        })
-        .await
-        .unwrap();
-        assert!(matches!(sent, Err(SendError::Stalled { .. })));
-        assert!(waited >= reading, "gave up after {waited:?}");
-
-        let (tx, mut rx) = channel(1 << 20);
-        tx.send_blocking(text(&"l".repeat(16 * 1024)), Duration::from_secs(5))
-            .unwrap();
-        assert!(tx.push(finished()));
-        assert_eq!(body(rx.next().await).len(), 16 * 1024);
-        let started = std::time::Instant::now();
-        assert_eq!(
-            tx.delivered(Duration::from_millis(50)).await,
-            Delivery::Stalled
-        );
-        assert!(
-            started.elapsed() >= reading,
-            "gave up after {:?}",
-            started.elapsed()
-        );
-    }
-
-    /// A client that goes away releases a waiting producer at once rather
-    /// than after the timeout.
-    #[tokio::test]
-    async fn dropping_the_stream_releases_a_waiting_producer() {
-        let event = text("x");
-        let (tx, rx) = channel(charge(&event));
-        tx.send_blocking(event.clone(), Duration::from_secs(5))
-            .unwrap();
-
-        let producer = std::thread::spawn(move || {
-            let started = Instant::now();
-            let result = tx.send_blocking(event, Duration::from_secs(30));
-            (result, started.elapsed())
-        });
-        tokio::time::sleep(Duration::from_millis(50)).await;
-        drop(rx);
-
-        let (result, waited) = tokio::task::spawn_blocking(move || producer.join().unwrap())
-            .await
-            .unwrap();
-        assert_eq!(result, Err(SendError::Closed));
-        assert!(waited < Duration::from_secs(10), "waited {waited:?}");
-    }
-
-    /// An abort throws the backlog away and the status is the next thing out.
-    #[tokio::test]
-    async fn an_abort_discards_the_backlog_and_ends_with_its_status() {
-        let (tx, mut rx) = channel(1 << 20);
-        for _ in 0..100 {
-            tx.send_blocking(text("queued"), Duration::from_secs(1))
-                .unwrap();
-        }
-        assert!(tx.queued_bytes() > 0);
-
-        tx.abort(Status::resource_exhausted("not reading"));
-        assert_eq!(tx.queued_bytes(), 0, "the backlog is freed immediately");
-
-        let status = rx.next().await.unwrap().unwrap_err();
-        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
-        assert!(rx.next().await.is_none());
-    }
-
-    /// A failure that is already queued survives a later abort, because it is
-    /// the more specific explanation.
-    #[tokio::test]
-    async fn an_abort_keeps_a_failure_that_was_already_queued() {
-        let (tx, mut rx) = channel(1 << 20);
-        tx.send_blocking(text("queued"), Duration::from_secs(1))
-            .unwrap();
-        tx.fail(Status::deadline_exceeded("idle"));
-        tx.abort(Status::resource_exhausted("not reading"));
-
-        let status = rx.next().await.unwrap().unwrap_err();
-        assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
-    }
-
-    #[tokio::test]
-    async fn an_abort_keeps_an_in_band_error_that_was_already_queued() {
-        let (tx, mut rx) = channel(1 << 20);
-        tx.send_blocking(text("queued"), Duration::from_secs(1))
-            .unwrap();
-        tx.push(pb::extract_response::Event::Error(
-            pb::StreamError::default(),
-        ));
-        tx.abort(Status::resource_exhausted("not reading"));
-
-        assert!(matches!(
-            rx.next().await,
-            Some(Ok(pb::ExtractResponse {
-                event: Some(pb::extract_response::Event::Error(_)),
-            }))
-        ));
-        assert!(rx.next().await.is_none());
-    }
-
-    #[tokio::test]
-    async fn an_abort_replaces_a_finished_whose_events_it_discards() {
-        let (tx, mut rx) = channel(1 << 20);
-        tx.send_blocking(text("queued"), Duration::from_secs(1))
-            .unwrap();
-        tx.push(finished());
-        tx.abort(Status::resource_exhausted("not reading"));
-
-        let status = rx.next().await.unwrap().unwrap_err();
-        assert_eq!(status.code(), tonic::Code::ResourceExhausted);
-    }
-
-    /// One event bigger than the whole queue still goes out, alone.
-    #[tokio::test]
-    async fn an_event_larger_than_the_queue_goes_through_on_its_own() {
-        let (tx, mut rx) = channel(64);
-        let big = "y".repeat(4096);
-        tx.send_blocking(text(&big), Duration::from_secs(1))
-            .unwrap();
-        tx.flush();
-        assert_eq!(body(rx.next().await), big);
-    }
-
-    /// Producers that all leave without a result end the stream with an
-    /// error, never with the OK status of an empty success.
-    #[tokio::test]
-    async fn losing_every_producer_without_a_result_is_an_error() {
-        let (tx, mut rx) = channel(1 << 20);
-        let handler = tx.clone();
-        handler
-            .send_blocking(text("partial"), Duration::from_secs(1))
-            .unwrap();
-        drop(handler);
-        drop(tx);
-
-        assert_eq!(body(rx.next().await), "partial");
-        let status = rx.next().await.unwrap().unwrap_err();
-        assert_eq!(status.code(), tonic::Code::Internal);
-        assert!(rx.next().await.is_none());
-    }
-
-    /// Delivery is reported once the stream takes the result, and a stream
-    /// nobody reads is given up on after the timeout.
-    #[tokio::test]
-    async fn delivery_waits_for_the_result_and_gives_up_without_progress() {
-        let (tx, mut rx) = channel(1 << 20);
-        tx.send_blocking(text("one"), Duration::from_secs(1))
-            .unwrap();
-        assert!(tx.push(finished()));
-
-        let started = std::time::Instant::now();
-        assert_eq!(
-            tx.delivered(Duration::from_millis(100)).await,
-            Delivery::Stalled
-        );
-        assert!(started.elapsed() >= Duration::from_millis(100));
-
-        let reader = tokio::spawn(async move { while rx.next().await.is_some() {} });
-        assert_eq!(
-            tx.delivered(Duration::from_secs(5)).await,
-            Delivery::Delivered
-        );
-        reader.await.unwrap();
-    }
-
-    /// A stream that goes away while the driver waits ends the wait.
-    #[tokio::test]
-    async fn delivery_ends_when_the_stream_goes_away() {
-        let (tx, rx) = channel(1 << 20);
-        assert!(tx.push(finished()));
-        let dropper = tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-            drop(rx);
-        });
-        assert_eq!(tx.delivered(Duration::from_secs(30)).await, Delivery::Gone);
-        dropper.await.unwrap();
-    }
-
-    /// Small events are charged for what they hold in memory, not only for
-    /// their few encoded bytes.
-    #[test]
-    fn a_tiny_event_is_charged_more_than_its_encoded_size() {
-        let element = pb::ExtractResponse {
-            event: Some(pb::extract_response::Event::Element(pb::ElementMatched {
-                rule_id: "a".to_owned(),
-                tag_name: "a".to_owned(),
-                attributes: vec![pb::Attribute {
-                    name: "x".to_owned(),
-                    value: "1".to_owned(),
-                    ..Default::default()
-                }],
-                ..Default::default()
-            })),
-        };
-        assert!(charge(&element) > 4 * element.encoded_len());
-    }
-}
+mod tests;
