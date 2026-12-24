@@ -61,7 +61,7 @@ async fn start_server() -> LolHtmlServiceClient<Channel> {
 /// Start a pre-configured service on an ephemeral localhost port and return a
 /// connected client.
 async fn start_configured_server(
-    service: pb::lol_html_service_server::LolHtmlServiceServer<LolHtmlGrpc>,
+    service: grpc_lol_html::gate::Gate,
 ) -> LolHtmlServiceClient<Channel> {
     let addr = serve(service).await;
     let channel = Endpoint::from_shared(format!("http://{addr}"))
@@ -76,7 +76,7 @@ async fn start_configured_server(
 /// windows are `window` bytes, so that a client which does not read backs the
 /// server up after kilobytes rather than megabytes.
 async fn start_server_with_client_window(
-    service: pb::lol_html_service_server::LolHtmlServiceServer<LolHtmlGrpc>,
+    service: grpc_lol_html::gate::Gate,
     window: u32,
 ) -> LolHtmlServiceClient<Channel> {
     connect_with_window(serve(service).await, window).await

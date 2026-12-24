@@ -44,12 +44,10 @@ use lol_html::errors::RewritingError;
 use lol_html::html_content::{Comment, Doctype, EndTag, TextChunk};
 use lol_html::send::{DocumentContentHandlers, ElementContentHandlers, HtmlRewriter, Settings};
 use tokio::sync::Semaphore;
-use tonic::codec::CompressionEncoding;
 use tonic::{Request, Response, Status, Streaming};
 use tracing::Instrument;
 
 use crate::errors::HandlerStop;
-use crate::limits::message_limit;
 use crate::outbound::{self, Delivery, Outbound, OutboundStream, SendError};
 use crate::proto::v1 as pb;
 use crate::release::Releases;
@@ -144,13 +142,14 @@ pub const DEFAULT_MAX_CONCURRENT_STREAMS: usize = 64;
 
 /// The `lolhtml.v1.LolHtmlService` implementation.
 pub struct LolHtmlGrpc {
-    max_chunk_bytes: usize,
-    idle_timeout: Duration,
+    pub(crate) max_chunk_bytes: usize,
+    pub(crate) idle_timeout: Duration,
     upload_timeout: Duration,
-    send_timeout: Duration,
+    pub(crate) send_timeout: Duration,
     outbound_buffer_bytes: usize,
     memory_ceiling: usize,
     stream_permits: Arc<Semaphore>,
+    pub(crate) unary_permits: Arc<Semaphore>,
 }
 
 impl Default for LolHtmlGrpc {
@@ -171,6 +170,7 @@ impl LolHtmlGrpc {
             outbound_buffer_bytes: DEFAULT_OUTBOUND_BUFFER_BYTES,
             memory_ceiling: DEFAULT_MEMORY_CEILING_BYTES,
             stream_permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_STREAMS)),
+            unary_permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_STREAMS)),
         }
     }
 
@@ -181,8 +181,9 @@ impl LolHtmlGrpc {
         self
     }
 
-    /// Override how long an `Extract` stream may idle before the server
-    /// ends it with `DEADLINE_EXCEEDED`.
+    /// Override how long an `Extract` stream may idle, and the message of a
+    /// `ValidateSelectors` or `GetServiceInfo` call may take to arrive, before
+    /// the server ends the call with `DEADLINE_EXCEEDED`.
     #[must_use]
     pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
         self.idle_timeout = timeout;
@@ -197,8 +198,8 @@ impl LolHtmlGrpc {
         self
     }
 
-    /// Override how long an `Extract` stream may go without its client taking
-    /// a response before the server ends it with `RESOURCE_EXHAUSTED`.
+    /// Override how long a call may go without its client taking any of the
+    /// response before the server ends it with `RESOURCE_EXHAUSTED`.
     #[must_use]
     pub fn with_send_timeout(mut self, timeout: Duration) -> Self {
         self.send_timeout = timeout;
@@ -219,28 +220,13 @@ impl LolHtmlGrpc {
         self
     }
 
-    /// Override the cap on simultaneously open `Extract` streams.
+    /// Override the cap on simultaneously open `Extract` streams, and with it
+    /// the one on other calls, which are counted apart.
     #[must_use]
     pub fn with_max_concurrent_streams(mut self, max: usize) -> Self {
         self.stream_permits = Arc::new(Semaphore::new(max));
+        self.unary_permits = Arc::new(Semaphore::new(max));
         self
-    }
-
-    /// Wrap this service in its generated tonic server.
-    ///
-    /// tonic's decoding limit follows the chunk cap, see [`message_limit`].
-    ///
-    /// zstd is enabled in both directions. Responses compress well — match
-    /// events are repetitive small messages — but a response is only ever
-    /// compressed for a client that advertised the encoding, so nothing
-    /// changes for one that did not ask.
-    #[must_use]
-    pub fn into_service(self) -> pb::lol_html_service_server::LolHtmlServiceServer<Self> {
-        let backstop = message_limit(self.max_chunk_bytes);
-        pb::lol_html_service_server::LolHtmlServiceServer::new(self)
-            .accept_compressed(CompressionEncoding::Zstd)
-            .send_compressed(CompressionEncoding::Zstd)
-            .max_decoding_message_size(backstop)
     }
 }
 
@@ -300,6 +286,8 @@ impl pb::lol_html_service_server::LolHtmlService for LolHtmlGrpc {
 
         let compiled = rules::compile(&options, self.memory_ceiling)?;
         let (outbound, stream) = outbound::channel(self.outbound_buffer_bytes);
+        let mut response = Response::new(stream);
+        response.extensions_mut().insert(outbound.source());
         let limits = Limits {
             max_chunk_bytes: self.max_chunk_bytes,
             idle_timeout: self.idle_timeout,
@@ -352,7 +340,7 @@ impl pb::lol_html_service_server::LolHtmlService for LolHtmlGrpc {
             .instrument(span),
         );
 
-        Ok(Response::new(stream))
+        Ok(response)
     }
 
     async fn validate_selectors(

@@ -19,6 +19,7 @@ exclude = ["bench", "demos"]
 encoding_rs = "0.8.44" # Charset label lookup, the same version lol-html uses.
 mime = "0.3.18" # Reads `<meta http-equiv>` charsets the way lol-html does.
 htmlize = { version = "1", features = ["unescape"] }
+http-body = "1" # Names the frames of the response body in `src/held.rs`.
 lol_html = "3.0.3"
 mimalloc = "0.1.52"
 prost = "0.14.6"

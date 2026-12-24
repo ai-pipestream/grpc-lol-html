@@ -109,12 +109,12 @@ naming the variable, rather than falling back to the default:
 | `GRPC_LOL_HTML_WORKERS` | CPU count | tokio worker threads |
 | `GRPC_LOL_HTML_MAX_CHUNK_BYTES` | 4 MiB | largest inbound chunk accepted |
 | `GRPC_LOL_HTML_WINDOW_BYTES` | 4 MiB | HTTP/2 initial stream and connection window |
-| `GRPC_LOL_HTML_IDLE_TIMEOUT_MS` | 60000 | end an `Extract` stream whose client stops sending, or never sends its options frame |
+| `GRPC_LOL_HTML_IDLE_TIMEOUT_MS` | 60000 | end a call whose client stops sending: an `Extract` stream without a chunk or its options frame, a `ValidateSelectors` or `GetServiceInfo` call without its whole message |
 | `GRPC_LOL_HTML_UPLOAD_TIMEOUT_MS` | 600000 | end an `Extract` stream whose upload takes longer than this in all |
-| `GRPC_LOL_HTML_SEND_TIMEOUT_MS` | 60000 | end an `Extract` stream whose client stops reading |
+| `GRPC_LOL_HTML_SEND_TIMEOUT_MS` | 60000 | end a call whose client stops reading |
 | `GRPC_LOL_HTML_OUTBOUND_BUFFER_BYTES` | 8 MiB | unsent events one stream may hold before the parse waits for its client |
 | `GRPC_LOL_HTML_MAX_MEMORY_BYTES` | 64 MiB | ceiling on the memory limit a call may ask for |
-| `GRPC_LOL_HTML_MAX_CONCURRENT_STREAMS` | 64 | cap on open `Extract` streams; past it, calls fail with `RESOURCE_EXHAUSTED` |
+| `GRPC_LOL_HTML_MAX_CONCURRENT_STREAMS` | 64 | cap on open `Extract` streams, and, counted apart, on `ValidateSelectors` and `GetServiceInfo` calls; past it, calls fail with `RESOURCE_EXHAUSTED` |
 
 The line the server logs when it starts to listen has
 `configured_limits_bytes`, the sum of these limits over all streams. With the
@@ -123,9 +123,11 @@ each of 64 calls. A call on an ordinary page holds a small part of that. Use it
 to size a host, but it is not a maximum: open calls with hostile documents and
 clients that do not read can take a few times as much. It leaves out events that
 take more memory than they are charged for, the compressed copy of a message,
-and what no limit counts yet: `ValidateSelectors` calls, and responses the
-transport keeps for a call that has ended
-([#26](https://github.com/ai-pipestream/grpc-lol-html/issues/26)).
+and the `ValidateSelectors` and `GetServiceInfo` calls: at most as many as the
+streams, each with a message of up to 1.25 MiB. A message made of empty rules
+takes far more once decoded, about 75 MiB for one of 1.25 MiB, and can be sent
+as a few hundred compressed bytes. It is refused then, but only once the client
+has finished sending or the idle timeout has passed. 64 such calls held 4.9 GiB.
 
 The idle timeout is idle, not total: it resets with every chunk that carries
 document bytes, so a long document that keeps sending never trips it. It
@@ -156,7 +158,13 @@ largest recent response takes at that rate: 16 seconds a MiB.
 Events wait in a per-stream buffer bounded in bytes; when it is full the parse
 waits for the client, and so does the reading of the upload. A client that takes nothing for the send timeout gets `RESOURCE_EXHAUSTED`,
 its unsent events are discarded, and its stream slot goes back to the pool,
-so 64 clients that never read cannot lock the service out. A client that
+so 64 clients that never read cannot lock the service out. A call keeps its slot
+until its last event is with the transport, which takes at most 64 KiB at a time,
+so what an ended call leaves behind for a client that keeps the stream open is
+about 128 KiB. Nothing counts such ended calls: a client can leave many of them
+open on its connection. When the call is ended in the middle of a large event, the client
+has a part of it, and its gRPC library may report that (tonic: `INTERNAL`,
+"Unexpected EOF") in place of the status. A client that
 cancels its call does not wait for that timeout: the slot is free at once when no
 parse is running, and otherwise as soon as the chunks the server has already
 received are parsed. Set the buffer
@@ -477,7 +485,7 @@ needs neither buf nor protoc.
 
 ```bash
 cargo build --release
-cargo test                                              # 111 tests
+cargo test                                              # 138 tests
 cargo clippy --all-targets --all-features -- -Dwarnings
 buf lint && buf build
 buf generate                                            # regenerate src/gen
