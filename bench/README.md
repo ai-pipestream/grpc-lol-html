@@ -76,8 +76,7 @@ an 8 MiB chunk cap while tonic's default decoding limit stayed at 4 MiB. Every
 chunk between the two was refused by the transport, with a message about
 decoded lengths rather than the `INVALID_ARGUMENT` that names the limit and
 says to split the document. The server now derives tonic's limit from its own
-cap at twice the value, and `an_oversized_chunk_is_refused_by_the_server_not_the_transport`
-pins it.
+cap, a little above it, and `tests/chunk_cap.rs` pins it.
 
 ## Caveats
 

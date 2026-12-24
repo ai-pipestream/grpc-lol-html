@@ -116,10 +116,14 @@ naming the variable, rather than falling back to the default:
 | `GRPC_LOL_HTML_MAX_MEMORY_BYTES` | 64 MiB | ceiling on the memory limit a call may ask for |
 | `GRPC_LOL_HTML_MAX_CONCURRENT_STREAMS` | 64 | cap on open `Extract` streams; past it, calls fail with `RESOURCE_EXHAUSTED` |
 
-The line the server logs when it starts to listen has `all_calls_max_bytes`,
-the most these settings let all calls hold together. With the defaults it is
-about 9 GiB, nearly all of it the 64 MiB memory limit, twice for each of 64
-calls. A call on an ordinary page holds a small part of that.
+The line the server logs when it starts to listen has
+`configured_limits_bytes`, the sum of these limits over all streams. With the
+defaults it is about 9 GiB, nearly all of it the 64 MiB memory limit, twice for
+each of 64 calls. A call on an ordinary page holds a small part of that. Use it
+to size a host, but it is not a maximum: clients that upload hostile documents
+and do not read can take a few times as much. It leaves out what the transport
+keeps of the responses, events that take more memory than they are charged for,
+and `ValidateSelectors` calls.
 
 The idle timeout is idle, not total: it resets with every chunk that carries
 document bytes, so a long document that keeps sending never trips it. It
@@ -341,11 +345,12 @@ larger than the whole buffer still goes out, alone, charged as if it filled
 the buffer exactly, so the real bound is the larger of the buffer and the
 largest single event: a reassembled text node or one huge attribute value can
 take a stream's queue up to the memory limit (64 MiB by default), not 8 MiB. The upload: one
-message, which is the chunk cap and 64 KiB, and one HTTP/2 window that is not
-read yet. The work and the output per element: at most 256 rules, with ids
-of at most 256 bytes and selectors of at most 4096. So a stream's memory has a
-ceiling set by configuration, and the process's by that times the stream cap;
-nothing in between depends on what the document says or how long it is.
+message, as received and as decoded, and one HTTP/2 window that is not read
+yet. The work and the output per element: at most 256 rules, with ids
+of at most 256 bytes and selectors of at most 4096. So what a stream
+holds follows from the configuration and not from how long the document is. The
+process can hold more than the sum of these limits, see
+[Configuration](#configuration).
 
 **UTF-16 is refused up front.** lol-html's tokenizer scans for ASCII markup
 bytes, so UTF-16LE/BE, ISO-2022-JP and `replacement` are rejected with
@@ -369,7 +374,9 @@ buffer each in-flight call holds. tonic's own decoding limit is 64 KiB above it,
 deliberately rather than equal, so an ordinary overshoot gets the
 `INVALID_ARGUMENT` that names the limit rather than the transport's
 `OutOfRange`. A larger message is refused from its length, before it is
-buffered. The options frame has to fit that limit too.
+buffered. One that is compressed is refused with `RESOURCE_EXHAUSTED` once it
+has decompressed to that limit. The limit is never below about 1.25 MiB, so the
+largest rule set fits also when the cap is small.
 
 **Parsing never runs on an async worker.** Every chunk is parsed on tokio's
 blocking pool, so even a very large one is one long parse on a thread nobody else

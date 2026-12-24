@@ -6,8 +6,10 @@
 use tonic::{Code, Status};
 
 use grpc_lol_html::LolHtmlGrpc;
+use grpc_lol_html::limits::MESSAGE_ALLOWANCE_BYTES;
 use grpc_lol_html::proto::v1 as pb;
-use grpc_lol_html::service::{DEFAULT_MAX_CHUNK_BYTES, MESSAGE_ALLOWANCE_BYTES};
+use grpc_lol_html::rules::{MAX_RULE_ID_BYTES, MAX_RULES, MAX_SELECTOR_BYTES};
+use grpc_lol_html::service::DEFAULT_MAX_CHUNK_BYTES;
 use pb::extract_response::Event;
 
 #[path = "support/calls.rs"]
@@ -36,8 +38,7 @@ async fn upload_at_once(service: LolHtmlGrpc, size: usize) -> Result<u64, Status
     Ok(read.expect("a call that succeeds has a result"))
 }
 
-/// The default takes one HTTP/2 window at once and not a byte more, so a
-/// message is never larger than the memory a call may use.
+/// The default takes one HTTP/2 window at once and not a byte more.
 #[tokio::test]
 async fn the_default_cap_is_four_mebibytes() {
     assert_eq!(DEFAULT_MAX_CHUNK_BYTES, 4 << 20);
@@ -58,7 +59,7 @@ async fn the_default_cap_is_four_mebibytes() {
 /// transport refuses it from its length, before it is buffered.
 #[tokio::test]
 async fn a_chunk_over_the_cap_is_refused_by_the_server_and_a_huge_one_by_the_transport() {
-    const CAP: usize = 128 * 1024;
+    const CAP: usize = 2 << 20;
     let limited = || LolHtmlGrpc::new().with_max_chunk_bytes(CAP);
 
     // The message is a few bytes longer than its chunk.
@@ -81,4 +82,37 @@ async fn a_chunk_over_the_cap_is_refused_by_the_server_and_a_huge_one_by_the_tra
         .await
         .expect_err("a message over the transport's limit");
     assert_eq!(refused.code(), Code::OutOfRange, "{refused:?}");
+}
+
+/// A small cap is for chunks. The largest rule set the server takes still
+/// fits the options frame.
+#[tokio::test]
+async fn the_largest_rule_set_fits_a_small_cap() {
+    let rules = (0..MAX_RULES).map(|n| {
+        let id = format!("{n:0>MAX_RULE_ID_BYTES$}");
+        let name = "a".repeat(MAX_SELECTOR_BYTES - 1);
+        pb::ExtractRule {
+            id,
+            selector: format!(".{name}"),
+            captures: vec![pb::Capture::TagName as i32],
+        }
+    });
+    let options = pb::ExtractOptions {
+        rules: rules.collect(),
+        ..Default::default()
+    };
+    let service = LolHtmlGrpc::new().with_max_chunk_bytes(1024);
+    let addr = serve(service.into_service()).await;
+    let mut client = connect_with_window(addr, 1 << 20).await;
+    let frames = [options_frame(options), chunk_frame(b"<p>x</p>")];
+    let mut stream = client
+        .extract(tokio_stream::iter(frames))
+        .await
+        .expect("the options are read")
+        .into_inner();
+    let mut finished = false;
+    while let Some(response) = stream.message().await.expect("the call succeeds") {
+        finished |= matches!(response.event, Some(Event::Finished(_)));
+    }
+    assert!(finished);
 }

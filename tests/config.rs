@@ -60,13 +60,13 @@ fn an_unusable_setting_stops_the_server_at_startup() {
     }
 }
 
-/// The line that says the server listens also says how much memory the
-/// settings let all calls hold together.
+/// The line that says the server listens also has the sum of the configured
+/// limits.
 #[test]
-fn the_startup_line_says_what_all_calls_may_hold() {
+fn the_startup_line_has_the_sum_of_the_limits() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_grpc-lol-html"))
         .env("GRPC_LOL_HTML_ADDR", "127.0.0.1:0")
-        .env("GRPC_LOL_HTML_MAX_CHUNK_BYTES", "1000000")
+        .env("GRPC_LOL_HTML_MAX_CHUNK_BYTES", "2000000")
         .env("GRPC_LOL_HTML_WINDOW_BYTES", "200000")
         .env("GRPC_LOL_HTML_OUTBOUND_BUFFER_BYTES", "30000")
         .env("GRPC_LOL_HTML_MAX_MEMORY_BYTES", "4000")
@@ -85,11 +85,11 @@ fn the_startup_line_says_what_all_calls_may_hold() {
     let _ = child.kill();
     let _ = child.wait();
 
-    // The allowance for a message is 64 KiB.
-    let all = 3 * (1_000_000 + 65_536 + 200_000 + 30_000 + 2 * 4_000);
+    // A message is counted twice, each with its allowance of 64 KiB.
+    let all = 3 * (2 * (2_000_000 + 65_536) + 200_000 + 30_000 + 2 * 4_000);
     let line = line.expect("the server says that it listens");
     assert!(
-        line.contains(&format!("all_calls_max_bytes={all}")),
+        line.contains(&format!("configured_limits_bytes={all}")),
         "the line should hold {all}: {line}"
     );
 }

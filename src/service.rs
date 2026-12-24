@@ -49,6 +49,7 @@ use tonic::{Request, Response, Status, Streaming};
 use tracing::Instrument;
 
 use crate::errors::HandlerStop;
+use crate::limits::message_limit;
 use crate::outbound::{self, Delivery, Outbound, OutboundStream, SendError};
 use crate::proto::v1 as pb;
 use crate::release::Releases;
@@ -72,9 +73,6 @@ use crate::{charset, convert, errors, rules};
 /// `OutOfRange` from the transport instead of the `INVALID_ARGUMENT` below
 /// that says what to do about it.
 pub const DEFAULT_MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
-
-/// How much larger than the chunk cap a whole request message may be.
-pub const MESSAGE_ALLOWANCE_BYTES: usize = 64 * 1024;
 
 /// Default for how long an open `Extract` stream may go without an inbound
 /// chunk that carries document bytes, in milliseconds.
@@ -230,14 +228,7 @@ impl LolHtmlGrpc {
 
     /// Wrap this service in its generated tonic server.
     ///
-    /// tonic's decoding limit is [`MESSAGE_ALLOWANCE_BYTES`] above the chunk
-    /// cap, deliberately, rather than equal to it. The two limits mean different things:
-    /// the cap is advice, refused with an `INVALID_ARGUMENT` that names the
-    /// number and says to split the document, while tonic's is a hard backstop
-    /// against a hostile length prefix. Setting them equal would make the
-    /// backstop fire first for every ordinary overshoot, and the caller would
-    /// get `OutOfRange` and a sentence about decoded message lengths instead
-    /// of the one telling them what to do.
+    /// tonic's decoding limit follows the chunk cap, see [`message_limit`].
     ///
     /// zstd is enabled in both directions. Responses compress well — match
     /// events are repetitive small messages — but a response is only ever
@@ -245,7 +236,7 @@ impl LolHtmlGrpc {
     /// changes for one that did not ask.
     #[must_use]
     pub fn into_service(self) -> pb::lol_html_service_server::LolHtmlServiceServer<Self> {
-        let backstop = self.max_chunk_bytes.saturating_add(MESSAGE_ALLOWANCE_BYTES);
+        let backstop = message_limit(self.max_chunk_bytes);
         pb::lol_html_service_server::LolHtmlServiceServer::new(self)
             .accept_compressed(CompressionEncoding::Zstd)
             .send_compressed(CompressionEncoding::Zstd)

@@ -77,8 +77,8 @@ inside run-to-run variance of each other, and the two-message extreme measured
 ~170 MiB/s in both a 5-iteration and a 7-iteration run — repeatable, not noise.
 Per-message cost got cheap enough (LTO, mimalloc) that the number of messages
 mostly stops mattering, and a client that can buffer the document whole does
-best of all. Chunk at whatever size the client already has; there is no longer
-a sweet spot to hit.
+best of all. There is no longer a sweet spot to hit below the server's cap,
+which is 4 MiB by default. The 16 MiB row needs a server with a larger one.
 
 ## What the cost is not
 

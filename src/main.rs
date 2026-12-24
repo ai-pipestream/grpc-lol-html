@@ -32,8 +32,8 @@
 //!   `RESOURCE_EXHAUSTED` (default: 64).
 //!
 //! Logging goes through `tracing`: `RUST_LOG` selects the filter
-//! (default `info`). The line at startup says how much memory the settings
-//! let all calls together hold.
+//! (default `info`). The line at startup has the sum of the configured
+//! limits over all streams, to size a host by.
 //!
 //! Parsing runs on tokio's blocking pool, one chunk per task, and a stream
 //! holds at most one blocking thread at a time. The pool's default ceiling
@@ -45,8 +45,8 @@ use std::time::Duration;
 use tonic::transport::Server;
 
 use grpc_lol_html::LolHtmlGrpc;
+use grpc_lol_html::limits::CallLimits;
 use grpc_lol_html::proto::v1 as pb;
-use grpc_lol_html::service::MESSAGE_ALLOWANCE_BYTES;
 
 /// The per-event allocation rate here is high — several heap objects per
 /// matched element, none of them retained — so the global allocator is on the
@@ -112,28 +112,6 @@ fn window_size(name: &str, bytes: usize) -> Result<u32, String> {
         .ok()
         .filter(|&window| window <= MAX_WINDOW_BYTES)
         .ok_or_else(|| format!("{name}={bytes} is larger than HTTP/2 allows ({MAX_WINDOW_BYTES})"))
-}
-
-/// What the settings let one call hold, in bytes.
-struct CallLimits {
-    chunk: usize,
-    window: usize,
-    outbound: usize,
-    memory: usize,
-}
-
-impl CallLimits {
-    /// The most that `streams` calls hold together: for each an unread
-    /// window, one message, its unsent events, and the memory limit once for
-    /// the parser and once for the text beside it.
-    fn all_calls(&self, streams: usize) -> usize {
-        self.window
-            .saturating_add(self.chunk)
-            .saturating_add(MESSAGE_ALLOWANCE_BYTES)
-            .saturating_add(self.outbound)
-            .saturating_add(self.memory.saturating_mul(2))
-            .saturating_mul(streams)
-    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -224,7 +202,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         %addr,
         window,
         streams,
-        all_calls_max_bytes = limits.all_calls(streams),
+        configured_limits_bytes = limits.total(streams),
         "grpc-lol-html listening"
     );
     Server::builder()
