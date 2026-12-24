@@ -124,7 +124,10 @@ to size a host, but it is not a maximum: open calls with hostile documents and
 clients that do not read can take a few times as much. It leaves out events that
 take more memory than they are charged for, the compressed copy of a message,
 and the `ValidateSelectors` and `GetServiceInfo` calls: at most as many as the
-streams, each with a message of up to 1.25 MiB, as received and as decoded.
+streams, each with a message of up to 1.25 MiB. A message made of empty rules
+takes far more once decoded, about 75 MiB for one of 1.25 MiB, and can be sent
+as a few hundred compressed bytes. It is refused then, but only once the client
+has finished sending or the idle timeout has passed. 64 such calls held 4.9 GiB.
 
 The idle timeout is idle, not total: it resets with every chunk that carries
 document bytes, so a long document that keeps sending never trips it. It

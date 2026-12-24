@@ -55,7 +55,10 @@ impl CallLimits {
     /// what the transport keeps of the responses, events that take more
     /// memory than their bytes or than the whole buffer, and calls other than
     /// `Extract`, which are as many as the streams at most and hold up to
-    /// [`UNARY_MESSAGE_LIMIT`] each, as received and as decoded.
+    /// [`UNARY_MESSAGE_LIMIT`] each as received. It takes a decoded message
+    /// for as large as the received one. Rules that say nothing are two bytes
+    /// there and a whole struct once decoded, 36 times as much and twice that
+    /// with the room their list grows by, and are refused only then.
     #[must_use]
     pub fn total(&self, streams: usize) -> usize {
         self.window

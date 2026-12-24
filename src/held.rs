@@ -9,8 +9,9 @@
 //! stream open, long after its call has ended and given its slot back.
 //!
 //! So a response goes to HTTP/2 through a [`HeldBody`], a piece of at most
-//! [`PIECE_BYTES`] at a time. hyper asks for the next piece only when the
-//! client has room for it. The rest waits here, where [`Held::cut`] frees it.
+//! [`PIECE_BYTES`] at a time. hyper takes one ahead and passes it on only when
+//! the client has room for it. The rest waits here, where [`Held::cut`] frees
+//! it.
 
 use std::pin::Pin;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -19,7 +20,7 @@ use std::time::Duration;
 
 use http_body::Frame;
 use prost::Message;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, OwnedSemaphorePermit};
 use tonic::Status;
 use tonic::body::Body;
 use tonic::codegen::Bytes;
@@ -47,9 +48,8 @@ struct State {
     body: Option<Body>,
     /// What is left of the encoded messages being passed on.
     rest: Bytes,
-    /// Something larger than a piece was encoded. The encoder keeps its
-    /// buffer, and every slice of it keeps it too, so pieces are copied out.
-    grown: bool,
+    /// The call's slot, if it is given back with the response.
+    slot: Option<OwnedSemaphorePermit>,
     /// What a cut response still has to say.
     ending: Option<Ending>,
     /// Everything was handed over, or the response is gone.
@@ -67,14 +67,19 @@ struct Ending {
 
 impl Held {
     /// Hold `body`. `source` is where its messages come from, if it is the
-    /// response of an `Extract` call.
+    /// response of an `Extract` call. `slot` is given back once the response
+    /// is over or cut, before the client can see that it is.
     #[must_use]
-    pub fn new(body: Body, source: Option<Source>) -> (Arc<Self>, HeldBody) {
+    pub fn new(
+        body: Body,
+        source: Option<Source>,
+        slot: Option<OwnedSemaphorePermit>,
+    ) -> (Arc<Self>, HeldBody) {
         let held = Arc::new(Self {
             state: Mutex::new(State {
                 body: Some(body),
                 rest: Bytes::new(),
-                grown: false,
+                slot,
                 ending: None,
                 over: false,
                 waker: None,
@@ -112,12 +117,14 @@ impl Held {
         };
         state.ending = Some(Ending { message, trailers });
         let discarded = (state.body.take(), std::mem::take(&mut state.rest));
+        let slot = state.slot.take();
         let waker = state.waker.take();
         drop(state);
 
         // Outside the lock: this can be megabytes, and dropping the body drops
         // the event stream in it.
         drop(discarded);
+        drop(slot);
         if let Some(waker) = waker {
             waker.wake();
         }
@@ -146,8 +153,10 @@ impl Held {
     fn end(&self, mut state: MutexGuard<'_, State>, delivered: bool) {
         let first = !std::mem::replace(&mut state.over, true);
         let discarded = (state.body.take(), std::mem::take(&mut state.rest));
+        let slot = state.slot.take();
         drop(state);
         drop(discarded);
+        drop(slot);
         if first {
             if let Some(source) = &self.source {
                 if delivered {
@@ -203,10 +212,7 @@ impl http_body::Body for HeldBody {
                 }
                 Poll::Ready(Some(Err(status))) => return Poll::Ready(Some(Err(status))),
                 Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
-                    Ok(data) => {
-                        state.grown |= data.len() > PIECE_BYTES;
-                        state.rest = data;
-                    }
+                    Ok(data) => state.rest = data,
                     // The trailers, which are the last of it.
                     Err(frame) => {
                         held.end(state, true);
@@ -216,10 +222,10 @@ impl http_body::Body for HeldBody {
             }
         }
         let size = state.rest.len().min(PIECE_BYTES);
-        let mut piece = state.rest.split_to(size);
-        if state.grown {
-            piece = Bytes::copy_from_slice(&piece);
-        }
+        // A copy, because a slice keeps the whole buffer it was encoded in.
+        // That can be megabytes for a slice of a few bytes: tonic makes the
+        // buffer as large as the message before compression.
+        let piece = Bytes::copy_from_slice(&state.rest.split_to(size));
         drop(state);
         if let Some(source) = &held.source {
             source.took(size as u64);
@@ -228,8 +234,17 @@ impl http_body::Body for HeldBody {
         Poll::Ready(Some(Ok(Frame::data(piece))))
     }
 
+    /// A refused call has a status in its headers and nothing after them, and
+    /// clients take it for a broken one unless the headers end the stream.
     fn is_end_stream(&self) -> bool {
-        self.held.lock().over
+        let state = self.held.lock();
+        state.over
+            || state.ending.is_none()
+                && state.rest.is_empty()
+                && state
+                    .body
+                    .as_ref()
+                    .is_some_and(http_body::Body::is_end_stream)
     }
 }
 

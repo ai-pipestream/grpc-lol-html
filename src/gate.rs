@@ -95,7 +95,7 @@ impl Service<http::Request<Body>> for Gate {
                 let Some(source) = parts.extensions.remove::<Source>() else {
                     return Ok(http::Response::from_parts(parts, body));
                 };
-                let (_, body) = Held::new(body, Some(source));
+                let (_, body) = Held::new(body, Some(source), None);
                 Ok(http::Response::from_parts(parts, Body::new(body)))
             });
         }
@@ -117,10 +117,9 @@ impl Service<http::Request<Body>> for Gate {
                 .into_http());
             };
             let (parts, body) = response?.into_parts();
-            let (held, body) = Held::new(body, None);
+            let (held, body) = Held::new(body, None, Some(permit));
             tokio::spawn(async move {
                 held.settle(send_timeout, &not_reading(send_timeout)).await;
-                drop(permit);
             });
             Ok(http::Response::from_parts(parts, Body::new(body)))
         })

@@ -7,6 +7,7 @@ use http_body::Body as _;
 use tonic::Code;
 
 use super::*;
+use crate::outbound::Delivery;
 
 /// Bytes that show, through the `Weak`, whether anything still holds them.
 struct Owned(Arc<Vec<u8>>);
@@ -41,7 +42,7 @@ impl http_body::Body for Encoded {
 }
 
 fn held(frames: impl IntoIterator<Item = Frame<Bytes>>) -> (Arc<Held>, HeldBody) {
-    Held::new(Body::new(Encoded(frames.into_iter().collect())), None)
+    Held::new(Body::new(Encoded(frames.into_iter().collect())), None, None)
 }
 
 async fn next(body: &mut HeldBody) -> Option<Frame<Bytes>> {
@@ -172,4 +173,98 @@ async fn settling_waits_for_a_client_that_reads() {
         .await
         .expect("the wait ends with the client")
         .expect("settle");
+}
+
+/// tonic compresses into a buffer as large as the message was before, so even
+/// a frame of a few bytes must not go out as a slice of it.
+#[tokio::test]
+async fn a_small_piece_does_not_keep_a_large_buffer() {
+    let (buffer, alive) = tracked(3 * PIECE_BYTES);
+    let compressed = buffer.slice(..100);
+    drop(buffer);
+    let (_held, mut body) = held([Frame::data(compressed)]);
+    let piece = next(&mut body).await.and_then(|f| f.into_data().ok());
+    assert_eq!(piece.map(|piece| piece.len()), Some(100));
+    assert!(alive.upgrade().is_none());
+}
+
+/// Nothing follows the headers of a refused call, and the body says so before
+/// it is polled.
+#[tokio::test]
+async fn an_empty_response_ends_with_its_headers() {
+    let (_held, body) = Held::new(Body::empty(), None, None);
+    assert!(body.is_end_stream());
+    let (held, body) = held([]);
+    assert!(!body.is_end_stream(), "what waits is not over");
+    held.cut(None, &Status::resource_exhausted("gone"));
+    assert!(!body.is_end_stream(), "the trailers are still to come");
+}
+
+/// The slot is free by the time the client can know that the response is
+/// over, and as soon as the response is given up.
+#[tokio::test]
+async fn the_slot_goes_back_with_the_response() {
+    let slots = Arc::new(tokio::sync::Semaphore::new(1));
+    let slot = || Some(Arc::clone(&slots).try_acquire_owned().expect("free"));
+    let frames = |frames: Vec<Frame<Bytes>>| Body::new(Encoded(frames.into()));
+    let end = trailers(&Status::ok("")).expect("trailers");
+
+    let (small, _) = tracked(10);
+    let response = vec![Frame::data(small), Frame::trailers(end)];
+    let (_held, mut body) = Held::new(frames(response), None, slot());
+    assert!(next(&mut body).await.is_some());
+    assert_eq!(slots.available_permits(), 0);
+    assert_eq!(code(next(&mut body).await), Code::Ok);
+    assert_eq!(slots.available_permits(), 1);
+
+    let (held, body) = Held::new(frames(vec![]), None, slot());
+    held.cut(None, &Status::resource_exhausted("gone"));
+    assert_eq!(slots.available_permits(), 1);
+    drop(body);
+
+    let (_held, body) = Held::new(frames(vec![]), None, slot());
+    drop(body);
+    assert_eq!(slots.available_permits(), 1);
+}
+
+/// A result is delivered when the last of it is with the transport, not when
+/// it is encoded, and every piece on the way there is progress.
+#[tokio::test]
+async fn a_result_is_delivered_with_its_last_piece() {
+    let timeout = Duration::from_millis(400);
+    let (outbound, _stream) = crate::outbound::channel(1 << 20);
+    let (large, _) = tracked(PIECE_BYTES + 1);
+    let end = trailers(&Status::ok("")).expect("trailers");
+    let encoded = Encoded([Frame::data(large), Frame::trailers(end)].into());
+    let (_held, mut body) = Held::new(Body::new(encoded), Some(outbound.source()), None);
+    assert!(next(&mut body).await.is_some());
+    assert!(next(&mut body).await.is_some());
+    let early = tokio::time::timeout(timeout / 4, outbound.delivered(timeout)).await;
+    assert!(early.is_err(), "the trailers are still here");
+    assert_eq!(code(next(&mut body).await), Code::Ok);
+    assert_eq!(outbound.delivered(timeout).await, Delivery::Delivered);
+
+    let (outbound, _stream) = crate::outbound::channel(1 << 20);
+    let source = outbound.source();
+    let waiting = tokio::spawn(async move { outbound.delivered(timeout).await });
+    for _ in 0..4 {
+        tokio::time::sleep(timeout / 2).await;
+        source.took(1);
+        assert!(!waiting.is_finished(), "slow, not gone");
+    }
+    assert_eq!(waiting.await.expect("no panic"), Delivery::Stalled);
+}
+
+/// The status the call failed with outlives an abort, also when the encoder
+/// has taken it already.
+#[tokio::test]
+async fn an_abort_keeps_a_status_the_encoder_has_taken() {
+    let (outbound, mut stream) = crate::outbound::channel(1 << 20);
+    let encoded = Body::new(Encoded(VecDeque::new()));
+    let (_held, mut body) = Held::new(encoded, Some(outbound.source()), None);
+    outbound.fail(Status::invalid_argument("why"));
+    let taken = tokio_stream::StreamExt::next(&mut stream).await;
+    assert!(taken.is_some_and(|item| item.is_err()));
+    outbound.abort(Status::resource_exhausted("not reading"));
+    assert_eq!(code(next(&mut body).await), Code::InvalidArgument);
 }
