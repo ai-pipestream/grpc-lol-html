@@ -75,8 +75,8 @@ call can hold is bounded by limits rather than by its input, and the bounds
 are the ones under [Safety](#safety): parser state and reassembled text by the
 call's memory limit, unsent events by the outbound buffer, one in-flight chunk
 by the chunk cap, and the work per element by the cap on rules. A document of
-any length, including one built to be hostile, stays inside them; the same
-test feeds the server a single 64 MiB text node and watches the peak not move.
+any length stays inside them, apart from the exceptions under
+[Configuration](#configuration); the same test feeds the server a single 64 MiB text node and watches the peak not move.
 
 You can also watch it happen. `demos/node-client` has a web viewer that POSTs a
 document and reads the events off the same response, drawing matches as they
@@ -120,10 +120,12 @@ The line the server logs when it starts to listen has
 `configured_limits_bytes`, the sum of these limits over all streams. With the
 defaults it is about 9 GiB, nearly all of it the 64 MiB memory limit, twice for
 each of 64 calls. A call on an ordinary page holds a small part of that. Use it
-to size a host, but it is not a maximum: clients that upload hostile documents
-and do not read can take a few times as much. It leaves out what the transport
-keeps of the responses, events that take more memory than they are charged for,
-and `ValidateSelectors` calls.
+to size a host, but it is not a maximum: open calls with hostile documents and
+clients that do not read can take a few times as much. It leaves out events that
+take more memory than they are charged for, the compressed copy of a message,
+and what no limit counts yet: `ValidateSelectors` calls, and responses the
+transport keeps for a call that has ended
+([#26](https://github.com/ai-pipestream/grpc-lol-html/issues/26)).
 
 The idle timeout is idle, not total: it resets with every chunk that carries
 document bytes, so a long document that keeps sending never trips it. It
