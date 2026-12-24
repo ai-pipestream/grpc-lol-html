@@ -34,6 +34,7 @@ use std::time::{Duration, Instant};
 use grpc_lol_html::LolHtmlGrpc;
 use grpc_lol_html::proto::v1 as pb;
 use grpc_lol_html::proto::v1::lol_html_service_client::LolHtmlServiceClient;
+use grpc_lol_html::service::DEFAULT_MAX_CHUNK_BYTES;
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::transport::{Channel, Endpoint, Server};
 
@@ -165,7 +166,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("using an already-running server at {addr}");
             addr
         }
-        Err(_) => start_server(args.window).await?,
+        Err(_) => start_server(args.window, args.chunk).await?,
     };
     let client = connect(&addr, args.window).await?;
 
@@ -423,10 +424,13 @@ fn report(document: &[u8], arms: &[(&str, &Vec<Timing>)]) {
 /// one window per round trip and cost about 100 ms of the result. A benchmark
 /// that configures its own subject differently from production is measuring
 /// the wrong program.
-async fn start_server(window: u32) -> Result<String, Box<dyn std::error::Error>> {
+/// The one exception is the chunk cap, which has to let `--chunk` through.
+async fn start_server(window: u32, chunk: usize) -> Result<String, Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
     let addr = listener.local_addr()?;
-    let service = LolHtmlGrpc::new().into_service();
+    let service = LolHtmlGrpc::new()
+        .with_max_chunk_bytes(chunk.max(DEFAULT_MAX_CHUNK_BYTES))
+        .into_service();
     tokio::spawn(async move {
         Server::builder()
             .tcp_nodelay(true)

@@ -75,8 +75,8 @@ call can hold is bounded by limits rather than by its input, and the bounds
 are the ones under [Safety](#safety): parser state and reassembled text by the
 call's memory limit, unsent events by the outbound buffer, one in-flight chunk
 by the chunk cap, and the work per element by the cap on rules. A document of
-any length, including one built to be hostile, stays inside them; the same
-test feeds the server a single 64 MiB text node and watches the peak not move.
+any length stays inside them, apart from the exceptions under
+[Configuration](#configuration); the same test feeds the server a single 64 MiB text node and watches the peak not move.
 
 You can also watch it happen. `demos/node-client` has a web viewer that POSTs a
 document and reads the events off the same response, drawing matches as they
@@ -107,7 +107,7 @@ naming the variable, rather than falling back to the default:
 |---|---|---|
 | `GRPC_LOL_HTML_ADDR` | `0.0.0.0:50057` | listen address |
 | `GRPC_LOL_HTML_WORKERS` | CPU count | tokio worker threads |
-| `GRPC_LOL_HTML_MAX_CHUNK_BYTES` | 100 MiB | largest inbound chunk accepted |
+| `GRPC_LOL_HTML_MAX_CHUNK_BYTES` | 4 MiB | largest inbound chunk accepted |
 | `GRPC_LOL_HTML_WINDOW_BYTES` | 4 MiB | HTTP/2 initial stream and connection window |
 | `GRPC_LOL_HTML_IDLE_TIMEOUT_MS` | 60000 | end an `Extract` stream whose client stops sending, or never sends its options frame |
 | `GRPC_LOL_HTML_UPLOAD_TIMEOUT_MS` | 600000 | end an `Extract` stream whose upload takes longer than this in all |
@@ -115,6 +115,17 @@ naming the variable, rather than falling back to the default:
 | `GRPC_LOL_HTML_OUTBOUND_BUFFER_BYTES` | 8 MiB | unsent events one stream may hold before the parse waits for its client |
 | `GRPC_LOL_HTML_MAX_MEMORY_BYTES` | 64 MiB | ceiling on the memory limit a call may ask for |
 | `GRPC_LOL_HTML_MAX_CONCURRENT_STREAMS` | 64 | cap on open `Extract` streams; past it, calls fail with `RESOURCE_EXHAUSTED` |
+
+The line the server logs when it starts to listen has
+`configured_limits_bytes`, the sum of these limits over all streams. With the
+defaults it is about 9 GiB, nearly all of it the 64 MiB memory limit, twice for
+each of 64 calls. A call on an ordinary page holds a small part of that. Use it
+to size a host, but it is not a maximum: open calls with hostile documents and
+clients that do not read can take a few times as much. It leaves out events that
+take more memory than they are charged for, the compressed copy of a message,
+and what no limit counts yet: `ValidateSelectors` calls, and responses the
+transport keeps for a call that has ended
+([#26](https://github.com/ai-pipestream/grpc-lol-html/issues/26)).
 
 The idle timeout is idle, not total: it resets with every chunk that carries
 document bytes, so a long document that keeps sending never trips it. It
@@ -273,7 +284,8 @@ Matches are sent in batches of about 32 KiB, and sooner when a batch does not
 fill: when the server waits for more of the upload, and the first match about
 20 ms after the call starts or as soon after that as it is found. So a page with
 one match near its start sends it early, also when the upload is faster than the
-parse. That holds when the first chunk follows the options within the 20 ms.
+parse. That holds unless the server has to wait for the upload past the 20 ms
+before it finds a match.
 `started` comes with the first match, when the server waits for the
 upload 20 ms or more after the call starts, or else with the result.
 
@@ -334,11 +346,13 @@ call ended after the send timeout if the client takes nothing. One event
 larger than the whole buffer still goes out, alone, charged as if it filled
 the buffer exactly, so the real bound is the larger of the buffer and the
 largest single event: a reassembled text node or one huge attribute value can
-take a stream's queue up to the memory limit (64 MiB by default), not 8 MiB. One inbound chunk: the
-chunk cap. The work and the output per element: at most 256 rules, with ids
-of at most 256 bytes and selectors of at most 4096. So a stream's memory has a
-ceiling set by configuration, and the process's by that times the stream cap;
-nothing in between depends on what the document says or how long it is.
+take a stream's queue up to the memory limit (64 MiB by default), not 8 MiB. The upload: one
+message, as received and as decoded, and one HTTP/2 window that is not read
+yet. The work and the output per element: at most 256 rules, with ids
+of at most 256 bytes and selectors of at most 4096. So what a stream
+holds follows from the configuration and not from how long the document is. The
+process can hold more than the sum of these limits, see
+[Configuration](#configuration).
 
 **UTF-16 is refused up front.** lol-html's tokenizer scans for ASCII markup
 bytes, so UTF-16LE/BE, ISO-2022-JP and `replacement` are rejected with
@@ -354,23 +368,26 @@ ended in, which differs from `started.encoding` when
 byte decoded; anything else means the captured text may not be what the
 document said, and the usual fix is to send the right `encoding`.
 
-**Chunk size is capped** at 100 MiB, tunable with
+**Chunk size is capped** at 4 MiB, tunable with
 `GRPC_LOL_HTML_MAX_CHUNK_BYTES`. This is not a document size limit; a document
 is any number of chunks and has no ceiling. It bounds how much one message
 carries, and so how long a single uninterruptible parse runs and how large a
-buffer each in-flight call holds. tonic's own decoding limit is derived from it
-at twice the value, deliberately above rather than equal, so an ordinary
-overshoot gets the `INVALID_ARGUMENT` that names the limit rather than the
-transport's `OutOfRange`.
+buffer each in-flight call holds. tonic's own decoding limit is 64 KiB above it,
+deliberately rather than equal, so an ordinary overshoot gets the
+`INVALID_ARGUMENT` that names the limit rather than the transport's
+`OutOfRange`. A larger message is refused from its length, before it is
+buffered. One that is compressed is refused with `RESOURCE_EXHAUSTED` once it
+has decompressed to that limit. The limit is never below about 1.25 MiB, so the
+largest rule set fits also when the cap is small.
 
 **Parsing never runs on an async worker.** Every chunk is parsed on tokio's
-blocking pool, so even a 100 MiB one is one long parse on a thread nobody else
+blocking pool, so even a very large one is one long parse on a thread nobody else
 is waiting for, rather than seconds in which health checks, keepalives and
 other streams cannot be served.
 `a_large_chunk_is_parsed_without_holding_up_other_calls` holds a call open
 mid-parse on a single-threaded runtime and requires it to be answered.
 
-Sending a chunk that large is allowed but pointless. The benchmark plateaus
+Raising the cap for larger chunks is allowed but pointless. The benchmark plateaus
 around 256 KiB: 16 KiB against 1 MiB is roughly 85 against 96 MiB/s, and above
 that nothing improves while the per-call buffer grows.
 

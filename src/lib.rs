@@ -27,6 +27,7 @@
 pub mod charset;
 pub mod convert;
 pub mod errors;
+pub mod limits;
 pub mod outbound;
 pub mod proto;
 pub mod release;

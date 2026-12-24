@@ -8,11 +8,10 @@
 //! - `GRPC_LOL_HTML_ADDR` — listen address (default `0.0.0.0:50057`).
 //! - `GRPC_LOL_HTML_WORKERS` — tokio worker threads (default: CPU count).
 //! - `GRPC_LOL_HTML_MAX_CHUNK_BYTES` — largest inbound chunk accepted
-//!   (default: 100 MiB). Not a document size limit: a document is any number
+//!   (default: 4 MiB). Not a document size limit: a document is any number
 //!   of chunks and has no ceiling. This only bounds how much one message may
-//!   carry, and with it how long a single uninterruptible parse runs. Lower
-//!   it on a host serving many concurrent callers, since an in-flight chunk
-//!   is buffered per call.
+//!   carry, and with it how long a single uninterruptible parse runs. An
+//!   in-flight chunk is buffered per call.
 //! - `GRPC_LOL_HTML_WINDOW_BYTES` — HTTP/2 initial stream and connection
 //!   window (default: 4 MiB).
 //! - `GRPC_LOL_HTML_IDLE_TIMEOUT_MS` — how long an open `Extract` stream may
@@ -33,7 +32,8 @@
 //!   `RESOURCE_EXHAUSTED` (default: 64).
 //!
 //! Logging goes through `tracing`: `RUST_LOG` selects the filter
-//! (default `info`).
+//! (default `info`). The line at startup has the sum of the configured
+//! limits over all streams, to size a host by.
 //!
 //! Parsing runs on tokio's blocking pool, one chunk per task, and a stream
 //! holds at most one blocking thread at a time. The pool's default ceiling
@@ -45,6 +45,7 @@ use std::time::Duration;
 use tonic::transport::Server;
 
 use grpc_lol_html::LolHtmlGrpc;
+use grpc_lol_html::limits::CallLimits;
 use grpc_lol_html::proto::v1 as pb;
 
 /// The per-event allocation rate here is high — several heap objects per
@@ -141,11 +142,32 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .unwrap_or_else(|_| DEFAULT_ADDR.to_string())
         .parse()?;
 
-    let grpc = LolHtmlGrpc::new()
-        .with_max_chunk_bytes(env_usize(
+    let window = window_size(
+        "GRPC_LOL_HTML_WINDOW_BYTES",
+        env_usize("GRPC_LOL_HTML_WINDOW_BYTES", DEFAULT_WINDOW_BYTES as usize)?,
+    )?;
+    let limits = CallLimits {
+        chunk: env_usize(
             "GRPC_LOL_HTML_MAX_CHUNK_BYTES",
             grpc_lol_html::service::DEFAULT_MAX_CHUNK_BYTES,
-        )?)
+        )?,
+        window: window as usize,
+        outbound: env_usize(
+            "GRPC_LOL_HTML_OUTBOUND_BUFFER_BYTES",
+            grpc_lol_html::service::DEFAULT_OUTBOUND_BUFFER_BYTES,
+        )?,
+        memory: env_usize(
+            "GRPC_LOL_HTML_MAX_MEMORY_BYTES",
+            grpc_lol_html::service::DEFAULT_MEMORY_CEILING_BYTES,
+        )?,
+    };
+    let streams = env_usize(
+        "GRPC_LOL_HTML_MAX_CONCURRENT_STREAMS",
+        grpc_lol_html::service::DEFAULT_MAX_CONCURRENT_STREAMS,
+    )?;
+
+    let grpc = LolHtmlGrpc::new()
+        .with_max_chunk_bytes(limits.chunk)
         .with_idle_timeout(Duration::from_millis(env_usize(
             "GRPC_LOL_HTML_IDLE_TIMEOUT_MS",
             grpc_lol_html::service::DEFAULT_IDLE_TIMEOUT_MS,
@@ -158,24 +180,10 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
             "GRPC_LOL_HTML_SEND_TIMEOUT_MS",
             grpc_lol_html::service::DEFAULT_SEND_TIMEOUT_MS,
         )? as u64))
-        .with_outbound_buffer_bytes(env_usize(
-            "GRPC_LOL_HTML_OUTBOUND_BUFFER_BYTES",
-            grpc_lol_html::service::DEFAULT_OUTBOUND_BUFFER_BYTES,
-        )?)
-        .with_max_memory_bytes(env_usize(
-            "GRPC_LOL_HTML_MAX_MEMORY_BYTES",
-            grpc_lol_html::service::DEFAULT_MEMORY_CEILING_BYTES,
-        )?)
-        .with_max_concurrent_streams(env_usize(
-            "GRPC_LOL_HTML_MAX_CONCURRENT_STREAMS",
-            grpc_lol_html::service::DEFAULT_MAX_CONCURRENT_STREAMS,
-        )?);
+        .with_outbound_buffer_bytes(limits.outbound)
+        .with_max_memory_bytes(limits.memory)
+        .with_max_concurrent_streams(streams);
     let service = grpc.into_service();
-
-    let window = window_size(
-        "GRPC_LOL_HTML_WINDOW_BYTES",
-        env_usize("GRPC_LOL_HTML_WINDOW_BYTES", DEFAULT_WINDOW_BYTES as usize)?,
-    )?;
 
     // Reflection (v1) so clients like grpcurl can discover the contract from a
     // live server instead of shipping the .proto files around.
@@ -190,7 +198,13 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .set_serving::<pb::lol_html_service_server::LolHtmlServiceServer<LolHtmlGrpc>>()
         .await;
 
-    tracing::info!(%addr, window, "grpc-lol-html listening");
+    tracing::info!(
+        %addr,
+        window,
+        streams,
+        configured_limits_bytes = limits.total(streams),
+        "grpc-lol-html listening"
+    );
     Server::builder()
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(60)))

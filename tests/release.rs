@@ -99,7 +99,8 @@ async fn read_one_after_another(heading: &str, count: usize) {
         ..Default::default()
     };
 
-    let addr = serve(LolHtmlGrpc::new().into_service()).await;
+    let service = LolHtmlGrpc::new().with_max_chunk_bytes(16 << 20);
+    let addr = serve(service.into_service()).await;
     let client = connect_with_window(addr, 65_535)
         .await
         .accept_compressed(tonic::codec::CompressionEncoding::Zstd);
