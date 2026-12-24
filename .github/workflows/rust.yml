@@ -6,7 +6,8 @@ on:
   push:
     branches: [master, develop]
   pull_request:
-    types: [opened, synchronize, reopened, ready_for_review]
+    # edited: one that is moved to another base needs another plan.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
   workflow_dispatch:
 
 # A newer push replaces the run it supersedes. Not on master.
@@ -39,6 +40,7 @@ jobs:
           BASE_REF: ${{ github.event.pull_request.base.ref }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
         run: scripts/ci-plan.sh | tee -a "$GITHUB_OUTPUT"
 
