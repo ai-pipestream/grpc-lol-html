@@ -113,8 +113,8 @@ async fn a_finished_call_counts_its_bytes_events_and_text() {
         service(),
         vec![
             options_frame(options),
-            chunk_frame(b"<a x=\"1\">hel"),
-            chunk_frame(b"lo</a><a>"),
+            chunk_frame(b"<a x=\"1\">hell"),
+            chunk_frame(b"o</a><a>"),
         ],
     )
     .await;
