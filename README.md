@@ -115,6 +115,7 @@ naming the variable, rather than falling back to the default:
 | `GRPC_LOL_HTML_OUTBOUND_BUFFER_BYTES` | 8 MiB | unsent events one stream may hold before the parse waits for its client |
 | `GRPC_LOL_HTML_MAX_MEMORY_BYTES` | 64 MiB | ceiling on the memory limit a call may ask for |
 | `GRPC_LOL_HTML_MAX_CONCURRENT_STREAMS` | 64 | cap on open `Extract` streams, and, counted apart, on `ValidateSelectors` and `GetServiceInfo` calls; past it, calls fail with `RESOURCE_EXHAUSTED` |
+| `GRPC_LOL_HTML_METRICS_INTERVAL_SECS` | 60 | seconds between two log lines with the process counters |
 
 The line the server logs when it starts to listen has
 `configured_limits_bytes`, the sum of these limits over all streams. With the
@@ -128,6 +129,23 @@ streams, each with a message of up to 1.25 MiB. A message made of empty rules
 takes far more once decoded, about 75 MiB for one of 1.25 MiB, and can be sent
 as a few hundred compressed bytes. It is refused then, but only once the client
 has finished sending or the idle timeout has passed. 64 such calls held 4.9 GiB.
+
+Every `GRPC_LOL_HTML_METRICS_INTERVAL_SECS` the server logs one line that starts
+with `metrics` and has these counters since it started, as `name=value`:
+
+| Counter | Counts |
+|---|---|
+| `streams_started` | `Extract` calls that got a stream slot. Less the four endings below, it is the number open now |
+| `streams_finished` | calls that ended with a `finished` event |
+| `streams_errored` | calls that ended with an `error` event |
+| `streams_failed` | calls the server ended with a status |
+| `streams_abandoned` | calls whose client hung up before it had its result |
+| `streams_rejected_at_cap` | calls refused because every slot was taken, not in `streams_started` |
+| `streams_idle_timeout`, `streams_upload_timeout`, `streams_not_reading` | failed calls whose client stopped sending, took too long to upload, or stopped reading |
+| `bail_outs` | finished calls that the memory limit cut short |
+| `bytes_parsed` | document bytes the parser took |
+| `events_out` | matches, text, comments, end tags and doctypes queued for clients |
+| `text_held_peak_bytes` | the most text and match state one call held at once |
 
 The idle timeout is idle, not total: it resets with every chunk that carries
 document bytes, so a long document that keeps sending never trips it. It
