@@ -4,6 +4,7 @@
 //! server cannot use stops it before it listens, rather than being replaced
 //! by the default without a word.
 
+use std::io::{BufRead, BufReader};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -42,6 +43,7 @@ fn an_unusable_setting_stops_the_server_at_startup() {
         ("GRPC_LOL_HTML_SEND_TIMEOUT_MS", "0"),
         ("GRPC_LOL_HTML_IDLE_TIMEOUT_MS", "60s"),
         ("GRPC_LOL_HTML_UPLOAD_TIMEOUT_MS", "0"),
+        ("GRPC_LOL_HTML_MAX_CHUNK_BYTES", "0"),
         ("GRPC_LOL_HTML_MAX_MEMORY_BYTES", "0"),
         ("GRPC_LOL_HTML_OUTBOUND_BUFFER_BYTES", "-1"),
         ("GRPC_LOL_HTML_MAX_CONCURRENT_STREAMS", "0"),
@@ -56,4 +58,38 @@ fn an_unusable_setting_stops_the_server_at_startup() {
             "{name}={value}: the error should name the setting: {stderr}"
         );
     }
+}
+
+/// The line that says the server listens also says how much memory the
+/// settings let all calls hold together.
+#[test]
+fn the_startup_line_says_what_all_calls_may_hold() {
+    let mut child = Command::new(env!("CARGO_BIN_EXE_grpc-lol-html"))
+        .env("GRPC_LOL_HTML_ADDR", "127.0.0.1:0")
+        .env("GRPC_LOL_HTML_MAX_CHUNK_BYTES", "1000000")
+        .env("GRPC_LOL_HTML_WINDOW_BYTES", "200000")
+        .env("GRPC_LOL_HTML_OUTBOUND_BUFFER_BYTES", "30000")
+        .env("GRPC_LOL_HTML_MAX_MEMORY_BYTES", "4000")
+        .env("GRPC_LOL_HTML_MAX_CONCURRENT_STREAMS", "3")
+        .env("RUST_LOG", "info")
+        .env("NO_COLOR", "1")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the server binary");
+    let output = child.stdout.take().expect("the server's output");
+    let line = BufReader::new(output)
+        .lines()
+        .map(|line| line.expect("read the log"))
+        .find(|line| line.contains("listening"));
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // The allowance for a message is 64 KiB.
+    let all = 3 * (1_000_000 + 65_536 + 200_000 + 30_000 + 2 * 4_000);
+    let line = line.expect("the server says that it listens");
+    assert!(
+        line.contains(&format!("all_calls_max_bytes={all}")),
+        "the line should hold {all}: {line}"
+    );
 }

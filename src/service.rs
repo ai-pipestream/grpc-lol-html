@@ -59,23 +59,22 @@ use crate::{charset, convert, errors, rules};
 ///
 /// Not a document size limit: a document is any number of chunks. This bounds
 /// how much one message carries: how long one uninterruptible
-/// `rewriter.write()` runs, and how large a buffer each in-flight call holds
-/// while it does.
+/// `rewriter.write()` runs, and how large a buffer each in-flight call holds.
 ///
-/// Generous on purpose, so a caller who wants to hand over a whole document
-/// in one message can. Nothing is gained by it: the benchmark shows upload
-/// throughput plateaus around a 256 KiB chunk, and 16 KiB against 1 MiB is the
-/// difference between roughly 85 and 96 MiB/s. Past that a larger chunk only
-/// buys a longer stretch in which one request occupies a blocking thread and
-/// a bigger transient buffer per in-flight call, so prefer 256 KiB to 1 MiB in
-/// a client unless there is a reason not to.
+/// The benchmark shows upload throughput plateaus around a 256 KiB chunk, and
+/// 16 KiB against 1 MiB is the difference between roughly 85 and 96 MiB/s, so
+/// prefer 256 KiB to 1 MiB in a client. This is as large as the default
+/// HTTP/2 window, which a call may fill with unread upload anyway.
 ///
 /// [`LolHtmlGrpc::into_service`] derives tonic's decoding limit from this, so
 /// the two cannot drift. They did once: this was 8 MiB while tonic's default
 /// stayed at 4 MiB, which made every chunk between the two fail with an opaque
 /// `OutOfRange` from the transport instead of the `INVALID_ARGUMENT` below
 /// that says what to do about it.
-pub const DEFAULT_MAX_CHUNK_BYTES: usize = 100 * 1024 * 1024;
+pub const DEFAULT_MAX_CHUNK_BYTES: usize = 4 * 1024 * 1024;
+
+/// How much larger than the chunk cap a whole request message may be.
+pub const MESSAGE_ALLOWANCE_BYTES: usize = 64 * 1024;
 
 /// Default for how long an open `Extract` stream may go without an inbound
 /// chunk that carries document bytes, in milliseconds.
@@ -231,8 +230,8 @@ impl LolHtmlGrpc {
 
     /// Wrap this service in its generated tonic server.
     ///
-    /// tonic's decoding limit is set to twice the chunk cap, deliberately
-    /// above it rather than equal to it. The two limits mean different things:
+    /// tonic's decoding limit is [`MESSAGE_ALLOWANCE_BYTES`] above the chunk
+    /// cap, deliberately, rather than equal to it. The two limits mean different things:
     /// the cap is advice, refused with an `INVALID_ARGUMENT` that names the
     /// number and says to split the document, while tonic's is a hard backstop
     /// against a hostile length prefix. Setting them equal would make the
@@ -246,7 +245,7 @@ impl LolHtmlGrpc {
     /// changes for one that did not ask.
     #[must_use]
     pub fn into_service(self) -> pb::lol_html_service_server::LolHtmlServiceServer<Self> {
-        let backstop = self.max_chunk_bytes.saturating_mul(2);
+        let backstop = self.max_chunk_bytes.saturating_add(MESSAGE_ALLOWANCE_BYTES);
         pb::lol_html_service_server::LolHtmlServiceServer::new(self)
             .accept_compressed(CompressionEncoding::Zstd)
             .send_compressed(CompressionEncoding::Zstd)
