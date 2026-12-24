@@ -16,8 +16,9 @@
 //!   window (default: 4 MiB).
 //! - `GRPC_LOL_HTML_IDLE_TIMEOUT_MS` — how long an open `Extract` stream may
 //!   go without an inbound chunk carrying document bytes, or wait for its
-//!   options frame, before the server ends it, and how long the message of
-//!   any other call may take to arrive (default: 60000).
+//!   options frame, before the server ends it, and how long the message of a
+//!   `ValidateSelectors` or `GetServiceInfo` call may take to arrive
+//!   (default: 60000).
 //! - `GRPC_LOL_HTML_UPLOAD_TIMEOUT_MS` — how long an `Extract` stream's whole
 //!   upload may take before the server ends it (default: 600000).
 //! - `GRPC_LOL_HTML_SEND_TIMEOUT_MS` — how long a call may go without its
@@ -29,8 +30,9 @@
 //!   may ask for in `MemoryLimits.max_bytes`; larger requests get the
 //!   ceiling (default: 64 MiB).
 //! - `GRPC_LOL_HTML_MAX_CONCURRENT_STREAMS` — cap on simultaneously open
-//!   `Extract` streams, and one of the same size on other calls; calls past
-//!   the cap fail fast with `RESOURCE_EXHAUSTED` (default: 64).
+//!   `Extract` streams, and one of the same size on `ValidateSelectors` and
+//!   `GetServiceInfo` calls together; calls past the cap fail fast with
+//!   `RESOURCE_EXHAUSTED` (default: 64).
 //!
 //! Logging goes through `tracing`: `RUST_LOG` selects the filter
 //! (default `info`). The line at startup has the sum of the configured

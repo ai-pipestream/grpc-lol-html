@@ -46,8 +46,10 @@ fn held(frames: impl IntoIterator<Item = Frame<Bytes>>) -> (Arc<Held>, HeldBody)
 }
 
 async fn next(body: &mut HeldBody) -> Option<Frame<Bytes>> {
-    std::future::poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx))
+    let frame = std::future::poll_fn(|cx| Pin::new(&mut *body).poll_frame(cx));
+    tokio::time::timeout(Duration::from_secs(20), frame)
         .await
+        .expect("a frame or the end, in time")
         .map(|frame| frame.expect("a frame"))
 }
 
@@ -147,7 +149,10 @@ async fn a_cut_between_messages_sends_the_failure() {
 /// none for the timeout is given up, and one that leaves ends the wait.
 #[tokio::test]
 async fn settling_waits_for_a_client_that_reads() {
-    let timeout = Duration::from_millis(400);
+    let timeout = Duration::from_millis(500);
+    // Longer than the timeout alone, shorter than it with the time to read a
+    // piece, and the four together are longer than that.
+    let pause = timeout + PIECE_READING_TIME / 4;
     let status = Status::resource_exhausted("not reading");
     let (large, alive) = tracked(5 * PIECE_BYTES);
     let (response, mut body) = held([Frame::data(large)]);
@@ -157,7 +162,7 @@ async fn settling_waits_for_a_client_that_reads() {
     });
     for _ in 0..4 {
         assert!(next(&mut body).await.is_some_and(|frame| frame.is_data()));
-        tokio::time::sleep(timeout / 2).await;
+        tokio::time::sleep(pause).await;
         assert!(alive.upgrade().is_some(), "slow, not gone");
     }
     tokio::time::timeout(Duration::from_secs(20), settling)

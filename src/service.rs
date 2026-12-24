@@ -181,8 +181,9 @@ impl LolHtmlGrpc {
         self
     }
 
-    /// Override how long an `Extract` stream may idle before the server
-    /// ends it with `DEADLINE_EXCEEDED`.
+    /// Override how long an `Extract` stream may idle, and the message of a
+    /// `ValidateSelectors` or `GetServiceInfo` call may take to arrive, before
+    /// the server ends the call with `DEADLINE_EXCEEDED`.
     #[must_use]
     pub fn with_idle_timeout(mut self, timeout: Duration) -> Self {
         self.idle_timeout = timeout;
@@ -197,8 +198,8 @@ impl LolHtmlGrpc {
         self
     }
 
-    /// Override how long an `Extract` stream may go without its client taking
-    /// a response before the server ends it with `RESOURCE_EXHAUSTED`.
+    /// Override how long a call may go without its client taking any of the
+    /// response before the server ends it with `RESOURCE_EXHAUSTED`.
     #[must_use]
     pub fn with_send_timeout(mut self, timeout: Duration) -> Self {
         self.send_timeout = timeout;
