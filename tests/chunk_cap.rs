@@ -58,7 +58,7 @@ async fn the_default_cap_is_four_mebibytes() {
 /// transport refuses it from its length, before it is buffered.
 #[tokio::test]
 async fn a_chunk_over_the_cap_is_refused_by_the_server_and_a_huge_one_by_the_transport() {
-    const CAP: usize = 64 * 1024;
+    const CAP: usize = 128 * 1024;
     let limited = || LolHtmlGrpc::new().with_max_chunk_bytes(CAP);
 
     // The message is a few bytes longer than its chunk.
