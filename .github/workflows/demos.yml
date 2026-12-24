@@ -6,16 +6,19 @@ name: Demos
 # it. The Java client also carries a test, holding it to its call deadlines.
 on:
   push:
-    branches: [master]
+    branches: [develop]
   pull_request:
+    branches: [master]
+    types: [opened, synchronize, reopened, ready_for_review]
 
 # A newer push to a pull request replaces the run it supersedes.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: true
 
 jobs:
   java:
+    if: ${{ !github.event.pull_request.draft }}
     runs-on: ubuntu-latest
     # Docker Hardened Images Temurin 21 JDK. dhi.io signs in with the Docker
     # Hub org credentials.
