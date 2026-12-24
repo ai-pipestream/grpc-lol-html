@@ -5,7 +5,8 @@
 # The tests and the images run where changes come together, on `develop`, and
 # not again for each pull request on its way there:
 #
-#   a push to develop                     tests, image
+#   a push to develop                     tests, image; nothing when it only
+#                                         brings develop to main's own commit
 #   a pull request into develop           compile
 #   a draft                               compile
 #   a pull request straight into main     tests, image
@@ -29,13 +30,18 @@
 #   scripts/ci-plan.sh image BASE   prints only image=, for publish.yml: whether
 #                                   anything but documentation changed since
 #                                   the commit BASE
+#   MAIN=main scripts/ci-plan.sh latest
+#                                   prints only latest=, for publish.yml: false
+#                                   when MAIN has newer code than HEAD, whose
+#                                   own run names the image, so that a slow run
+#                                   does not put an old image back
 set -euo pipefail
 
 none=0000000000000000000000000000000000000000 # What GitHub sends for a new branch.
 
-# Whether something other than documentation differs between commit $1 and HEAD.
+# Whether something other than documentation differs between commit $1 and $2.
 code_since() {
-  local base=$1 all other
+  local base=$1 head=${2:-HEAD} all other
   if [ -z "$base" ] || [ "$base" = "$none" ]; then
     echo "no commit to compare with" >&2
     return 0
@@ -45,14 +51,25 @@ code_since() {
     return 0
   fi
   # --no-renames, so that a file moved into docs/ still counts where it was.
-  all=$(git diff --no-renames --name-only "$base" HEAD)
-  other=$(git diff --no-renames --name-only "$base" HEAD -- . ':(exclude,glob)*.md' ':(exclude)docs')
+  all=$(git diff --no-renames --name-only "$base" "$head")
+  other=$(git diff --no-renames --name-only "$base" "$head" -- . ':(exclude,glob)*.md' ':(exclude)docs')
   printf '%s\n' "changed:" "${all:-nothing}" >&2
   [ -z "$all" ] || [ -n "$other" ]
 }
 
 if [ "${1:-}" = image ]; then
   if code_since "${2:-}"; then echo image=true; else echo image=false; fi
+  exit 0
+fi
+
+if [ "${1:-}" = latest ]; then
+  git fetch --quiet --depth=1 origin "refs/heads/${MAIN:?}"
+  tip=$(git rev-parse FETCH_HEAD)
+  if [ "$tip" != "$(git rev-parse HEAD)" ] && code_since HEAD "$tip"; then
+    echo latest=false
+  else
+    echo latest=true
+  fi
   exit 0
 fi
 
@@ -68,18 +85,24 @@ case "$EVENT" in
         base=${BEFORE:-}
       fi
     else
-      full
       base=$(git ls-remote origin "refs/heads/$MAIN" | cut -f1)
+      if [ "$base" = "$(git rev-parse HEAD)" ]; then
+        echo "this is $MAIN's own commit, tested on its way there" >&2
+      else
+        full
+      fi
     fi
     ;;
   pull_request)
-    : "${DRAFT:?}" "${BASE_REF:?}" "${BASE_SHA:?}" "${HEAD_REF:?}" "${SAME_REPO:?}"
+    : "${DRAFT:?}" "${BASE_REF:?}" "${BASE_SHA:?}" "${HEAD_REF:?}" "${HEAD_SHA:?}" "${SAME_REPO:?}"
     base=$BASE_SHA
     if [ "$DRAFT" = true ] || [ "$BASE_REF" != "$MAIN" ]; then
       compile=true
-    # HEAD is the pull request merged into main, and its second parent the
-    # commit that was pushed.
-    elif [ "$HEAD_REF" = develop ] && [ "$SAME_REPO" = true ] && git diff --quiet HEAD^2 HEAD; then
+    # On GitHub HEAD is the pull request merged into main, and its second
+    # parent the commit that was pushed. Where it is that commit itself,
+    # nothing is known about main.
+    elif [ "$HEAD_REF" = develop ] && [ "$SAME_REPO" = true ] &&
+      [ "$(git rev-parse --quiet --verify HEAD^2)" = "$HEAD_SHA" ] && git diff --quiet HEAD^2 HEAD; then
       echo "develop's own run has tested these files" >&2
     else
       full

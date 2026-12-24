@@ -12,13 +12,15 @@
 - The merged version on `develop` gets two to three review passes, by how
   complex it is, from different reviewers who did not write it. They are posted
   on the pull request from `develop` to master. It is merged with two `PASS`
-  verdicts at its head, no unresolved `BLOCK`, and green checks. Then `develop`
-  is brought up to master.
+  verdicts at its head, no unresolved `BLOCK`, and green checks. If main has
+  something that `develop` lacks, it is merged into `develop` first. Afterwards
+  `develop` is brought up to master.
 - Dependency bumps keep the rule that gRParse's `AGENTS.md` gives for them.
 - A pull request that breaks `develop` is reverted there, and the rest goes on
   without it.
-- Only an urgent fix goes straight into master. It gets the whole CI and the same
-  reviews, and master is merged back into `develop` afterwards.
+- Only an urgent fix goes straight into master, as a pull request of its own and
+  never as a push. It gets the whole CI and the same reviews, and master is
+  merged back into `develop` afterwards.
 - A reviewer may fix a draft, and says so in a comment on it before starting.
 - A `BLOCK` means a problem in the code, and the reviewer names it: the file
   and the behaviour that is wrong. CI that has not finished, a reviewer

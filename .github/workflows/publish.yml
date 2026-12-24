@@ -14,7 +14,8 @@ name: Publish Images
 # takes several times as long under emulation. Both images are pushed
 # by digest there, which gives them no name. Only when both platforms are
 # built, and the tests in the service's build passed on both, does the
-# `publish` job name them, so a failure leaves the old images in place.
+# `publish` job name them, so a failure leaves the old images in place. A run
+# that is overtaken by newer code on master leaves :latest to that code's run.
 on:
   push:
     branches: [master]
@@ -39,6 +40,9 @@ jobs:
   changes:
     if: ${{ github.server_url == 'https://github.com' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # To find the last run that published.
     outputs:
       image: ${{ steps.changes.outputs.image }}
       version: ${{ steps.version.outputs.version }}
@@ -47,8 +51,16 @@ jobs:
       - name: Look for changes that are not documentation
         id: changes
         env:
-          BASE: ${{ github.ref_type == 'branch' && github.event.before || '' }}
-        run: scripts/ci-plan.sh image "$BASE" >> "$GITHUB_OUTPUT"
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          base=
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = branch ]; then
+            # Not the push before this one: its own run may have failed.
+            base=$(gh run list --workflow publish.yml --event push --branch "$GITHUB_REF_NAME" \
+              --status success --limit 1 --json headSha --jq '.[].headSha')
+          fi
+          scripts/ci-plan.sh image "$base" >> "$GITHUB_OUTPUT"
       - name: Resolve the version
         id: version
         shell: bash
@@ -137,6 +149,7 @@ jobs:
     needs: [changes, build]
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - name: Collect the digests
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
@@ -151,6 +164,11 @@ jobs:
           registry: docker.io
           username: ${{ secrets.DOCKER_USER }}
           password: ${{ secrets.DOCKER_TOKEN }}
+      - name: Look for newer code on master
+        id: newer
+        env:
+          MAIN: master
+        run: scripts/ci-plan.sh latest >> "$GITHUB_OUTPUT"
       - name: Compute tags
         id: tags
         shell: bash
@@ -173,16 +191,20 @@ jobs:
         env:
           SERVICE_TAGS: ${{ steps.tags.outputs.svc }}
           VIEWER_TAGS: ${{ steps.tags.outputs.ui }}
+          LATEST: ${{ steps.newer.outputs.latest }}
         run: |
           set -euo pipefail
           cd "$RUNNER_TEMP/digests"
           name() { # REPOSITORY IMAGE TAGS
-            IFS=, read -ra names <<< "$3"
+            IFS=, read -ra all <<< "$3"
             tags=()
-            for name in "${names[@]}"; do tags+=(--tag "$name"); done
-            docker buildx imagetools create "${tags[@]}" \
+            for tag in "${all[@]}"; do
+              if [ "$LATEST" = true ] || [ "$tag" != "$1:latest" ]; then tags+=("$tag"); fi
+            done
+            if [ ${#tags[@]} = 0 ]; then echo "$1: left to the newer run"; return; fi
+            docker buildx imagetools create "${tags[@]/#/--tag=}" \
               "$1@$(cat "$2-amd64")" "$1@$(cat "$2-arm64")"
-            docker buildx imagetools inspect --raw "$1:latest" | jq --exit-status \
+            docker buildx imagetools inspect --raw "${tags[0]}" | jq --exit-status \
               '[.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64", "linux/arm64"]'
           }
           name "$SERVICE" service "$SERVICE_TAGS"
