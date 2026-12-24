@@ -1874,9 +1874,15 @@ async fn a_client_that_reads_only_after_uploading_gets_resource_exhausted_not_a_
 /// its read, so the in-band error or the bail-out was thrown away and
 /// replaced by `RESOURCE_EXHAUSTED` a send timeout later. Now the rest of the
 /// upload is read and dropped while the result waits.
+///
+/// What is timed is the wait for each single frame, both ways, not the whole
+/// exchange: a waiting client stands still at one frame, while a slow machine
+/// takes longer over all of them. The send timeout is far beyond either, so a
+/// server that waits for it cannot pass for a slow one.
 #[tokio::test]
 async fn an_early_ending_reaches_a_client_that_reads_only_after_uploading() {
-    let send_timeout = std::time::Duration::from_secs(5);
+    let send_timeout = std::time::Duration::from_secs(60);
+    let longest_wait = std::time::Duration::from_secs(5);
     let client = start_server_with_client_window(
         LolHtmlGrpc::new()
             .with_outbound_buffer_bytes(64 << 20)
@@ -1909,7 +1915,6 @@ async fn an_early_ending_reaches_a_client_that_reads_only_after_uploading() {
 
         let (tx, rx) = tokio::sync::mpsc::channel(1);
         tx.send(options_frame(options)).await.unwrap();
-        let started = std::time::Instant::now();
         let mut stream = client
             .clone()
             .extract(tokio_stream::wrappers::ReceiverStream::new(rx))
@@ -1919,29 +1924,22 @@ async fn an_early_ending_reaches_a_client_that_reads_only_after_uploading() {
 
         // Chunks well inside the memory limit, which the parser's own input
         // buffer counts against.
-        let chunks = document.clone();
-        let upload = async move {
-            for chunk in chunks.chunks(16 * 1024) {
-                tx.send(chunk_frame(chunk)).await.unwrap();
-            }
-        };
-        tokio::time::timeout(send_timeout / 2, upload)
-            .await
-            .expect("the upload must be able to finish after the parse has ended");
+        for chunk in document.chunks(16 * 1024) {
+            tokio::time::timeout(longest_wait, tx.send(chunk_frame(chunk)))
+                .await
+                .expect("the upload must be able to finish after the parse has ended")
+                .unwrap();
+        }
+        drop(tx);
 
         let mut events = Vec::new();
-        while let Some(event) = stream
-            .message()
+        while let Some(event) = tokio::time::timeout(longest_wait, stream.message())
             .await
+            .expect("the result must come without a wait")
             .unwrap_or_else(|status| panic!("bail out {graceful_bail_out}: {status:?}"))
         {
             events.push(event);
         }
-        assert!(
-            started.elapsed() < send_timeout,
-            "the result took {:?}",
-            started.elapsed()
-        );
         let delivered = only!(events, Event::Element)
             .iter()
             .filter(|element| element.rule_id == "img")
