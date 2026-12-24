@@ -2,7 +2,7 @@ name: Rust
 
 on:
   push:
-    branches: [main]
+    branches: [master]
   pull_request:
 
 # A newer push to a pull request replaces the run it supersedes.
