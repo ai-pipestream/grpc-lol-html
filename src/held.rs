@@ -26,12 +26,16 @@ use tonic::body::Body;
 use tonic::codegen::Bytes;
 use tonic::codegen::http::HeaderMap;
 
-use crate::outbound::Source;
+use crate::outbound::{MIN_READ_RATE, Source};
 use crate::proto::v1 as pb;
 
 /// The most that goes to HTTP/2 at once. About two of these wait there, or in
 /// hyper, for a client that has no room.
 pub const PIECE_BYTES: usize = 64 * 1024;
+
+/// How long a client reading at [`MIN_READ_RATE`] takes for one piece.
+const PIECE_READING_TIME: Duration =
+    Duration::from_millis(PIECE_BYTES as u64 * 1000 / MIN_READ_RATE);
 
 /// One response that is on its way, shared by its [`HeldBody`] and by whoever
 /// may give up on its client.
@@ -131,8 +135,10 @@ impl Held {
     }
 
     /// Wait until the client has taken the response or is gone. Once it has
-    /// taken nothing for `timeout`, cut the response with `status`.
+    /// taken nothing for `timeout`, counted from when it could have read the
+    /// last piece at [`MIN_READ_RATE`], cut the response with `status`.
     pub async fn settle(&self, timeout: Duration, status: &Status) {
+        let timeout = timeout + PIECE_READING_TIME;
         loop {
             // Registered before the state is read, so that nothing sent in
             // between is lost.
@@ -210,7 +216,10 @@ impl http_body::Body for HeldBody {
                     held.end(state, true);
                     return Poll::Ready(None);
                 }
-                Poll::Ready(Some(Err(status))) => return Poll::Ready(Some(Err(status))),
+                Poll::Ready(Some(Err(status))) => {
+                    held.end(state, false);
+                    return Poll::Ready(Some(Err(status)));
+                }
                 Poll::Ready(Some(Ok(frame))) => match frame.into_data() {
                     Ok(data) => state.rest = data,
                     // The trailers, which are the last of it.

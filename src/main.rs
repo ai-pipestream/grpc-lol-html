@@ -20,9 +20,9 @@
 //!   any other call may take to arrive (default: 60000).
 //! - `GRPC_LOL_HTML_UPLOAD_TIMEOUT_MS` — how long an `Extract` stream's whole
 //!   upload may take before the server ends it (default: 600000).
-//! - `GRPC_LOL_HTML_SEND_TIMEOUT_MS` — how long an open `Extract` stream may
-//!   go without its client taking a response while events wait, before the
-//!   server ends it with `RESOURCE_EXHAUSTED` (default: 60000).
+//! - `GRPC_LOL_HTML_SEND_TIMEOUT_MS` — how long a call may go without its
+//!   client taking any of the response that waits for it, before the server
+//!   ends it with `RESOURCE_EXHAUSTED` (default: 60000).
 //! - `GRPC_LOL_HTML_OUTBOUND_BUFFER_BYTES` — byte budget for one stream's
 //!   events waiting to be sent (default: 8 MiB).
 //! - `GRPC_LOL_HTML_MAX_MEMORY_BYTES` — ceiling on the memory limit a call

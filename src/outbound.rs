@@ -117,6 +117,7 @@ pub fn channel(capacity: usize) -> (Outbound, OutboundStream) {
             delivered: false,
             closed: false,
             held: None,
+            cut: false,
             taken_failure: None,
             producer_waiting: false,
             driver_waiting: false,
@@ -156,7 +157,7 @@ pub enum SendError {
 /// How a wait for the call's terminal item ended.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Delivery {
-    /// The response stream has taken the terminal item.
+    /// The transport has taken the terminal item.
     Delivered,
     /// The response stream is gone.
     Gone,
@@ -230,7 +231,7 @@ struct Shared {
     epoch: Instant,
     /// When a client reading at [`MIN_READ_RATE`] will have read the events
     /// handed over so far, each on its own, in nanoseconds after `epoch`.
-    /// Only the stream writes it, before `taken` moves.
+    /// Only what hands events or pieces over writes it, before `taken` moves.
     read_by: AtomicU64,
     /// Signalled when room is made and a producer is waiting.
     room: Condvar,
@@ -283,13 +284,16 @@ struct State {
     producers: usize,
     /// A terminal item is queued, so nothing more is accepted.
     ended: bool,
-    /// The stream has taken the terminal item.
+    /// The transport has taken the terminal item.
     delivered: bool,
     /// The stream is gone, so nothing will be read again.
     closed: bool,
     /// The response body, once there is one. It is what is delivered or
     /// closed then, not the stream, which it encodes ahead of the client.
     held: Option<Weak<Held>>,
+    /// The body was given up, or is about to be, so the stream has nothing
+    /// more to hand over.
+    cut: bool,
     /// The status the stream has taken, if the call ended with one.
     taken_failure: Option<Status>,
     /// A producer is blocked waiting for room.
@@ -563,8 +567,14 @@ impl Outbound {
         );
         batch.bytes = 0;
         state.queued = 0;
+        state.released = 0;
+        state.unreleased = 0;
         state.ended = true;
         let held = state.held.clone();
+        // The transport may be polling the stream right now, and holds the
+        // body until it has an answer. The stream must not end the response in
+        // its own way before the cut below does.
+        state.cut = held.is_some();
         let last = kept.map_or_else(|| Err(status.clone()), |kept| kept.item);
         let waker = if held.is_none() {
             state.queue.push_back(Queued::free(last.clone()));
@@ -592,7 +602,7 @@ impl Outbound {
         }
     }
 
-    /// Wait until the response stream has taken the call's terminal item.
+    /// Wait until the transport has taken the call's terminal item.
     ///
     /// Gives up once the client has taken nothing for `timeout`; like the
     /// wait for room, every event taken starts the wait over, once the client
@@ -711,6 +721,9 @@ impl Stream for OutboundStream {
             // The batch is all handed over: give its bytes back and take the
             // next release in its place.
             let mut state = this.shared.lock();
+            if state.cut {
+                return Poll::Pending;
+            }
             state.queued -= batch.bytes;
             let released = std::mem::take(&mut state.released);
             if released == state.queue.len() {
@@ -755,18 +768,19 @@ impl Stream for OutboundStream {
         let Some(Queued { item, size, .. }) = batch.items.pop_front() else {
             unreachable!("a batch that was just refilled is not empty");
         };
-        drop(batch);
-        this.shared.hand_over(size);
-
+        let mut held = false;
         if is_terminal(&item) {
             this.done = true;
+            // Still under the batch's lock, so that an abort finds the status
+            // either in the batch or here.
             let mut state = this.shared.lock();
-            let held = state.held.is_some();
+            held = state.held.is_some();
             state.taken_failure = item.as_ref().err().cloned();
-            drop(state);
-            if !held {
-                this.shared.delivered();
-            }
+        }
+        drop(batch);
+        this.shared.hand_over(size);
+        if this.done && !held {
+            this.shared.delivered();
         }
         Poll::Ready(Some(item))
     }

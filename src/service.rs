@@ -397,7 +397,7 @@ enum Ending {
 }
 
 /// The status a call ends with when its client stops reading.
-pub(crate) fn not_reading(send_timeout: Duration) -> Status {
+fn not_reading(send_timeout: Duration) -> Status {
     Status::resource_exhausted(format!(
         "the client took no responses for {} ms while events were waiting, so the stream \
          was ended; read the response stream while uploading, not after",

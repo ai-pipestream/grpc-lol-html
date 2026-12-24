@@ -160,7 +160,10 @@ async fn settling_waits_for_a_client_that_reads() {
         tokio::time::sleep(timeout / 2).await;
         assert!(alive.upgrade().is_some(), "slow, not gone");
     }
-    settling.await.expect("settle");
+    tokio::time::timeout(Duration::from_secs(20), settling)
+        .await
+        .expect("a client that stops is given up")
+        .expect("settle");
     assert!(alive.upgrade().is_none());
     assert_eq!(code(next(&mut body).await), Code::ResourceExhausted);
 
@@ -184,8 +187,8 @@ async fn a_small_piece_does_not_keep_a_large_buffer() {
     drop(buffer);
     let (_held, mut body) = held([Frame::data(compressed)]);
     let piece = next(&mut body).await.and_then(|f| f.into_data().ok());
-    assert_eq!(piece.map(|piece| piece.len()), Some(100));
-    assert!(alive.upgrade().is_none());
+    assert_eq!(piece.as_ref().map(Bytes::len), Some(100));
+    assert!(alive.upgrade().is_none(), "the piece is a copy");
 }
 
 /// Nothing follows the headers of a refused call, and the body says so before
@@ -245,14 +248,20 @@ async fn a_result_is_delivered_with_its_last_piece() {
     assert_eq!(outbound.delivered(timeout).await, Delivery::Delivered);
 
     let (outbound, _stream) = crate::outbound::channel(1 << 20);
-    let source = outbound.source();
+    let encoded = (0..4).map(|_| Frame::data(tracked(1).0)).collect();
+    let source = Some(outbound.source());
+    let (_held, mut body) = Held::new(Body::new(Encoded(encoded)), source, None);
     let waiting = tokio::spawn(async move { outbound.delivered(timeout).await });
     for _ in 0..4 {
         tokio::time::sleep(timeout / 2).await;
-        source.took(1);
+        assert!(next(&mut body).await.is_some());
         assert!(!waiting.is_finished(), "slow, not gone");
     }
-    assert_eq!(waiting.await.expect("no panic"), Delivery::Stalled);
+    let given_up = tokio::time::timeout(Duration::from_secs(20), waiting).await;
+    assert_eq!(
+        given_up.expect("in time").expect("no panic"),
+        Delivery::Stalled
+    );
 }
 
 /// The status the call failed with outlives an abort, also when the encoder
@@ -267,4 +276,55 @@ async fn an_abort_keeps_a_status_the_encoder_has_taken() {
     assert!(taken.is_some_and(|item| item.is_err()));
     outbound.abort(Status::resource_exhausted("not reading"));
     assert_eq!(code(next(&mut body).await), Code::InvalidArgument);
+}
+
+/// The transport polls the body on one thread while the call is given up on
+/// another. Whichever comes first, the client gets the status the call failed
+/// with, and never another one of the server's making.
+#[test]
+fn an_abort_while_the_body_is_polled_keeps_the_status() {
+    for round in 0..3000 {
+        let (outbound, stream) = crate::outbound::channel(1 << 20);
+        let encoder = tonic::codec::EncodeBody::new_server(
+            tonic_prost::ProstEncoder::<pb::ExtractResponse>::default(),
+            stream,
+            None,
+            tonic::codec::SingleMessageCompressionOverride::default(),
+            None,
+        );
+        let (_held, mut body) = Held::new(Body::new(encoder), Some(outbound.source()), None);
+        assert!(outbound.push(pb::extract_response::Event::Text(pb::TextNode::default())));
+        // Every other call has failed on its own before it is given up.
+        let failed = round % 2 == 0;
+        if failed {
+            outbound.fail(Status::invalid_argument("why"));
+        }
+        let start = std::sync::Barrier::new(2);
+        let trailers = std::thread::scope(|threads| {
+            threads.spawn(|| {
+                start.wait();
+                // A little later each time, to meet every step of the poll.
+                for _ in 0..round / 4 {
+                    std::hint::spin_loop();
+                }
+                outbound.abort(Status::resource_exhausted("not reading"));
+            });
+            start.wait();
+            let mut cx = Context::from_waker(Waker::noop());
+            loop {
+                match Pin::new(&mut body).poll_frame(&mut cx) {
+                    Poll::Ready(Some(Ok(frame))) if frame.is_trailers() => break frame,
+                    Poll::Ready(Some(Ok(_))) => {}
+                    Poll::Ready(other) => panic!("no trailers: {other:?}"),
+                    Poll::Pending => std::thread::yield_now(),
+                }
+            }
+        });
+        let expected = if failed {
+            Code::InvalidArgument
+        } else {
+            Code::ResourceExhausted
+        };
+        assert_eq!(code(Some(trailers)), expected, "round {round}");
+    }
 }

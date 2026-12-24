@@ -363,3 +363,17 @@ fn a_tiny_event_is_charged_more_than_its_encoded_size() {
     };
     assert!(charge(&element) > 4 * element.encoded_len());
 }
+
+/// An abort leaves the queue to the body it is about to cut, which may be
+/// polling the stream at that moment.
+#[tokio::test]
+async fn an_aborted_stream_waits_to_be_cut() {
+    let (outbound, mut stream) = channel(1 << 20);
+    outbound.source().attach(Weak::new());
+    assert_eq!(outbound.send_blocking(text("lost"), Duration::ZERO), Ok(()));
+    outbound.flush();
+    outbound.abort(Status::resource_exhausted("not reading"));
+    drop(outbound);
+    let next = tokio::time::timeout(Duration::from_millis(20), stream.next()).await;
+    assert!(next.is_err(), "neither an event nor an end of its own");
+}

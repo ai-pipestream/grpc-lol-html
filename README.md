@@ -109,12 +109,12 @@ naming the variable, rather than falling back to the default:
 | `GRPC_LOL_HTML_WORKERS` | CPU count | tokio worker threads |
 | `GRPC_LOL_HTML_MAX_CHUNK_BYTES` | 4 MiB | largest inbound chunk accepted |
 | `GRPC_LOL_HTML_WINDOW_BYTES` | 4 MiB | HTTP/2 initial stream and connection window |
-| `GRPC_LOL_HTML_IDLE_TIMEOUT_MS` | 60000 | end a call whose client stops sending: an `Extract` stream without a chunk or its options frame, any other call without its whole message |
+| `GRPC_LOL_HTML_IDLE_TIMEOUT_MS` | 60000 | end a call whose client stops sending: an `Extract` stream without a chunk or its options frame, a `ValidateSelectors` or `GetServiceInfo` call without its whole message |
 | `GRPC_LOL_HTML_UPLOAD_TIMEOUT_MS` | 600000 | end an `Extract` stream whose upload takes longer than this in all |
 | `GRPC_LOL_HTML_SEND_TIMEOUT_MS` | 60000 | end a call whose client stops reading |
 | `GRPC_LOL_HTML_OUTBOUND_BUFFER_BYTES` | 8 MiB | unsent events one stream may hold before the parse waits for its client |
 | `GRPC_LOL_HTML_MAX_MEMORY_BYTES` | 64 MiB | ceiling on the memory limit a call may ask for |
-| `GRPC_LOL_HTML_MAX_CONCURRENT_STREAMS` | 64 | cap on open `Extract` streams, and, counted apart, on other calls; past it, calls fail with `RESOURCE_EXHAUSTED` |
+| `GRPC_LOL_HTML_MAX_CONCURRENT_STREAMS` | 64 | cap on open `Extract` streams, and, counted apart, on `ValidateSelectors` and `GetServiceInfo` calls; past it, calls fail with `RESOURCE_EXHAUSTED` |
 
 The line the server logs when it starts to listen has
 `configured_limits_bytes`, the sum of these limits over all streams. With the
@@ -161,7 +161,8 @@ its unsent events are discarded, and its stream slot goes back to the pool,
 so 64 clients that never read cannot lock the service out. A call keeps its slot
 until its last event is with the transport, which takes at most 64 KiB at a time,
 so what an ended call leaves behind for a client that keeps the stream open is
-about 128 KiB. When the call is ended in the middle of a large event, the client
+about 128 KiB. Nothing counts such ended calls: a client can leave many of them
+open on its connection. When the call is ended in the middle of a large event, the client
 has a part of it, and its gRPC library may report that (tonic: `INTERNAL`,
 "Unexpected EOF") in place of the status. A client that
 cancels its call does not wait for that timeout: the slot is free at once when no
@@ -484,7 +485,7 @@ needs neither buf nor protoc.
 
 ```bash
 cargo build --release
-cargo test                                              # 111 tests
+cargo test                                              # 138 tests
 cargo clippy --all-targets --all-features -- -Dwarnings
 buf lint && buf build
 buf generate                                            # regenerate src/gen

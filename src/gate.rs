@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
 
+use http_body::Body as _;
 use tokio::sync::Semaphore;
 use tonic::Status;
 use tonic::body::Body;
@@ -24,7 +25,7 @@ use crate::held::Held;
 use crate::limits::{UNARY_MESSAGE_LIMIT, message_limit};
 use crate::outbound::Source;
 use crate::proto::v1::lol_html_service_server::{LolHtmlServiceServer, SERVICE_NAME};
-use crate::service::{LolHtmlGrpc, not_reading};
+use crate::service::LolHtmlGrpc;
 
 /// The path of the one streaming call.
 const EXTRACT: &str = "/lolhtml.v1.LolHtmlService/Extract";
@@ -117,9 +118,17 @@ impl Service<http::Request<Body>> for Gate {
                 .into_http());
             };
             let (parts, body) = response?.into_parts();
+            if body.is_end_stream() {
+                // Refused: the status is in the headers and nothing follows.
+                return Ok(http::Response::from_parts(parts, body));
+            }
             let (held, body) = Held::new(body, None, Some(permit));
             tokio::spawn(async move {
-                held.settle(send_timeout, &not_reading(send_timeout)).await;
+                let status = Status::resource_exhausted(format!(
+                    "the client took nothing of the response for {} ms",
+                    send_timeout.as_millis()
+                ));
+                held.settle(send_timeout, &status).await;
             });
             Ok(http::Response::from_parts(parts, Body::new(body)))
         })
