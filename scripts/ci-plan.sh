@@ -27,14 +27,19 @@
 # code.
 #
 #   scripts/ci-plan.sh              reads the variables below
-#   scripts/ci-plan.sh image BASE   prints only image=, for publish.yml: whether
+#   scripts/ci-plan.sh image BASE...
+#                                   prints only image=, for publish.yml: whether
 #                                   anything but documentation changed since
-#                                   the commit BASE
+#                                   one of the commits
 #   MAIN=main scripts/ci-plan.sh latest
 #                                   prints only latest=, for publish.yml: false
 #                                   when MAIN has newer code than HEAD, whose
 #                                   own run names the image, so that a slow run
 #                                   does not put an old image back
+#   scripts/ci-plan.sh version 1.2.3
+#                                   for publish.yml: fails unless the tag v1.2.3
+#                                   is at HEAD, so that a version names one
+#                                   commit's image, whichever run is last
 set -euo pipefail
 
 none=0000000000000000000000000000000000000000 # What GitHub sends for a new branch.
@@ -58,7 +63,11 @@ code_since() {
 }
 
 if [ "${1:-}" = image ]; then
-  if code_since "${2:-}"; then echo image=true; else echo image=false; fi
+  shift
+  for base in "${@:-}"; do
+    if code_since "$base"; then echo image=true; exit 0; fi
+  done
+  echo image=false
   exit 0
 fi
 
@@ -69,6 +78,18 @@ if [ "${1:-}" = latest ]; then
     echo latest=false
   else
     echo latest=true
+  fi
+  exit 0
+fi
+
+if [ "${1:-}" = version ]; then
+  tag=refs/tags/v${2:?}
+  # An annotated tag is an object of its own; ^{} is the commit it is for.
+  refs=$(git ls-remote origin "$tag" "$tag^{}")
+  commit=$(printf '%s\n' "$refs" | sort -k2 | tail -n 1 | cut -f1)
+  if [ "$commit" != "$(git rev-parse HEAD)" ]; then
+    echo "v$2 is ${commit:-no tag}, and not this commit, whose image cannot have that name" >&2
+    exit 1
   fi
   exit 0
 fi
