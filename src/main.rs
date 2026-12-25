@@ -37,7 +37,9 @@
 //!   are logged, see [`grpc_lol_html::metrics`] (default: 60).
 //!
 //! Logging goes through `tracing`: `RUST_LOG` selects the filter
-//! (default `info`). The line at startup has the sum of the configured
+//! (default `info`). A thread of its own writes the lines, so that a reader
+//! of the log who stops cannot stop a call: up to [`LOG_LINES`] wait, further
+//! ones are dropped and counted. The line at startup has the sum of the configured
 //! limits over all streams, to size a host by.
 //!
 //! Parsing runs on tokio's blocking pool, one chunk per task, and a stream
@@ -49,6 +51,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tonic::transport::Server;
+use tracing_appender::non_blocking::ErrorCounter;
 
 use grpc_lol_html::LolHtmlGrpc;
 use grpc_lol_html::limits::CallLimits;
@@ -128,10 +131,19 @@ fn window_size(name: &str, bytes: usize) -> Result<u32, String> {
         .ok_or_else(|| format!("{name}={bytes} is larger than HTTP/2 allows ({MAX_WINDOW_BYTES})"))
 }
 
+/// Log lines that may wait for a reader. At the default level a line is a few
+/// hundred bytes.
+const LOG_LINES: usize = 1024;
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     // `RUST_LOG` drives the filter when set; the default is `info`, which is
     // one line per finished stream plus lifecycle events.
+    let (log, written_at_exit) = tracing_appender::non_blocking::NonBlockingBuilder::default()
+        .buffered_lines_limit(LOG_LINES)
+        .finish(std::io::stdout());
+    let dropped = log.error_counter();
     tracing_subscriber::fmt()
+        .with_writer(log)
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
@@ -148,10 +160,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .worker_threads(workers)
         .build()?;
 
-    runtime.block_on(serve())
+    let served = runtime.block_on(serve(dropped));
+    // Writes what still waits, for as long as somebody reads.
+    drop(written_at_exit);
+    served
 }
 
-async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+async fn serve(dropped: ErrorCounter) -> Result<(), Box<dyn std::error::Error>> {
     let addr = std::env::var("GRPC_LOL_HTML_ADDR")
         .unwrap_or_else(|_| DEFAULT_ADDR.to_string())
         .parse()?;
@@ -228,7 +243,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         configured_limits_bytes = limits.total(streams),
         "grpc-lol-html listening"
     );
-    metrics::spawn_reporter(&metrics, Duration::from_secs(metrics_interval as u64));
+    metrics::spawn_reporter(
+        &metrics,
+        Duration::from_secs(metrics_interval as u64),
+        move || dropped.dropped_lines(),
+    );
     Server::builder()
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(60)))
@@ -242,6 +261,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .add_service(health)
         .serve_with_shutdown(addr, shutdown_signal())
         .await?;
+    tracing::info!("{}", metrics.snapshot());
     tracing::info!("grpc-lol-html shut down");
     Ok(())
 }
