@@ -249,15 +249,25 @@ impl Drop for Call {
 }
 
 /// Log the counters every `interval`, until the last other user of them is
-/// gone.
-pub fn spawn_reporter(metrics: &Arc<Metrics>, interval: Duration) {
+/// gone, and how many log lines were dropped, when they are more than the last time.
+pub fn spawn_reporter(
+    metrics: &Arc<Metrics>,
+    interval: Duration,
+    log_lines_dropped: impl Fn() -> usize + Send + 'static,
+) {
     let metrics = Arc::downgrade(metrics);
     tokio::spawn(async move {
+        let mut reported = 0;
         loop {
             tokio::time::sleep(interval).await;
             let Some(metrics) = metrics.upgrade() else {
                 return;
             };
+            let dropped = log_lines_dropped();
+            if dropped > reported {
+                tracing::warn!(dropped, "log lines were dropped: nobody read them");
+                reported = dropped;
+            }
             tracing::info!("{}", metrics.snapshot());
         }
     });

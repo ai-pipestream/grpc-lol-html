@@ -191,7 +191,10 @@ clients to treat as a flood.
 
 Logs go through [tracing](https://docs.rs/tracing): `RUST_LOG` picks the
 filter (default `info`), and at that level each finished stream logs one line
-with its bytes parsed, matches, bail-out flag and duration.
+with its bytes parsed, matches, bail-out flag and duration. A thread of its own
+writes them, so a call never waits for whoever reads the log. While nobody does,
+1024 lines wait and further ones are dropped; the server then logs how many. When
+it is stopped it logs the counters once more.
 
 The server also answers the standard gRPC health protocol
 (`grpc.health.v1.Health/Check`): both the empty service name and

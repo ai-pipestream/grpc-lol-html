@@ -454,3 +454,51 @@ fn the_server_logs_the_counters() {
     reader.join().expect("the log's reader");
     assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
 }
+
+/// Whoever reads the log may stop. The server neither waits for them nor lets a
+/// call wait.
+#[tokio::test]
+async fn a_log_that_nobody_reads_holds_up_no_call() {
+    // A pipe that is full from the start. The thread fills it and is stuck in
+    // the write until the test drops the reader.
+    let (reader, writer) = std::io::pipe().expect("a pipe");
+    let mut filler = writer.try_clone().expect("a second writer");
+    std::thread::spawn(move || std::io::Write::write_all(&mut filler, &vec![b'\n'; 4 << 20]));
+    tokio::time::sleep(SHORT).await;
+
+    let port = std::net::TcpListener::bind("127.0.0.1:0")
+        .and_then(|listener| listener.local_addr())
+        .expect("a free port");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_grpc-lol-html"))
+        .env("GRPC_LOL_HTML_ADDR", port.to_string())
+        .env("GRPC_LOL_HTML_METRICS_INTERVAL_SECS", "1")
+        .env("RUST_LOG", "info")
+        .stdout(writer)
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("spawn the server binary");
+    let call = async {
+        while tokio::net::TcpStream::connect(port).await.is_err() {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        // Past the first line with the counters.
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        let mut client = connect_with_window(port, 64 * 1024).await;
+        let frames = vec![options_frame(every_anchor()), chunk_frame(&anchors(1))];
+        let mut events = client
+            .extract(tokio_stream::iter(frames))
+            .await?
+            .into_inner();
+        let mut seen = 0;
+        while events.message().await?.is_some() {
+            seen += 1;
+        }
+        Ok::<_, Status>(seen)
+    };
+    let seen = tokio::time::timeout(Duration::from_secs(20), call).await;
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(reader);
+    let seen = seen.expect("the call must not wait for the log");
+    assert!(seen.expect("the call is served") > 1);
+}
