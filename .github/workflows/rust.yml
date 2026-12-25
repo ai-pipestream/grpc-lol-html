@@ -42,6 +42,7 @@ jobs:
           HEAD_REF: ${{ github.event.pull_request.head.ref }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+        shell: bash # With pipefail, so that a plan that fails is not an empty one.
         run: scripts/ci-plan.sh | tee -a "$GITHUB_OUTPUT"
 
   compile:

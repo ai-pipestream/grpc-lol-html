@@ -113,26 +113,29 @@ expect "documentation on main on Forgejo" "false true false" EVENT=push REF_NAME
 git checkout --quiet code
 expect "a master branch" "false false false" EVENT=push REF_NAME=master MAIN=master "BEFORE=$first"
 
-# image BASE WANT NAME, with HEAD as it is.
+# image WANT NAME BASE..., with HEAD as it is.
 image() {
   local got
-  got=$(bash "$plan" image "$1" 2>/dev/null)
-  if [ "$got" != "image=$2" ]; then
-    echo "FAIL: publishing, $3: want $2, got $got" >&2
+  got=$(bash "$plan" image "${@:3}" 2>/dev/null)
+  if [ "$got" != "image=$1" ]; then
+    echo "FAIL: publishing, $2: want $1, got $got" >&2
     failed=1
   fi
 }
-image "$first" true "code"
-image "" true "a tag"
-image 0000000000000000000000000000000000000000 true "a new branch"
-image 1111111111111111111111111111111111111111 true "a base that is gone"
-image "$(git rev-parse HEAD)" true "nothing changed"
+image true "code" "$first"
+image true "a tag" ""
+image true "a new branch" 0000000000000000000000000000000000000000
+image true "a base that is gone" 1111111111111111111111111111111111111111
+image true "nothing changed" "$(git rev-parse HEAD)"
 git checkout --quiet text
-image "$first" false "documentation"
+image false "documentation" "$first"
+image true "code since one of two commits" "$first" "$(git rev-parse code)"
+image false "documentation since both" "$first" "$first"
+image true "nothing named"
 branch deep; commit deep deep/NOTES.md > /dev/null
-image "$first" true "a Markdown file further down"
+image true "a Markdown file further down" "$first"
 branch moved; git checkout --quiet moved; git mv src/lib.rs docs/lib.rs; git commit --quiet --message moved
-image "$first" true "code moved into docs"
+image true "code moved into docs" "$first"
 
 # latest WANT NAME, with HEAD as it is and main as it is at the origin.
 latest() {
@@ -158,7 +161,30 @@ git checkout --quiet "$code"
 latest latest=true "the newest code"
 git checkout --quiet "$text"
 latest latest=false "newer code on main"
+
+# version WANT VERSION NAME, with HEAD as it is and the tags at the origin.
+version() {
+  local got=0
+  bash "$plan" version "$2" 2>/dev/null || got=$?
+  if [ "$got" != "$1" ]; then
+    echo "FAIL: version, $3: want $1, got $got" >&2
+    failed=1
+  fi
+}
+version 1 1.0.0 "no such tag"
+git tag v1.0.0; git tag --annotate --message release v1.1.0; git tag v1.1.0-rc
+git push --quiet origin v1.0.0 v1.1.0 v1.1.0-rc
+version 0 1.0.0 "a tag at this commit"
+version 0 1.1.0 "an annotated tag"
+version 1 1.1 "the beginning of a tag"
+git push --quiet origin "+$code:refs/tags/v1.0.0"
+version 1 1.0.0 "a tag that was moved"
+git tag --force --annotate --message release v1.1.0 "$code" > /dev/null
+git push --quiet --force origin v1.1.0
+version 1 1.1.0 "an annotated tag that was moved"
+
 git remote set-url origin "$dir/gone"
 latest "exit 128" "main cannot be read"
+version 128 1.0.0 "the tags cannot be read"
 
 exit "$failed"
