@@ -191,6 +191,13 @@ async fn start_server_process(
         // Zeroing the delay makes the shipped binary behave for the
         // measurement like the reading the claim needs.
         .env("MIMALLOC_PURGE_DELAY", "0")
+        // Where transparent huge pages are on, the kernel swaps a thread
+        // heap's scattered 4 KiB pages for a whole 2 MiB one at a moment of
+        // its own choosing, and the resident set then counts memory the server
+        // never touched. Merged partway through a run, that took a server that
+        // holds nothing from 18 MiB to about 50 and read as state held between
+        // calls. Without them the resident set is the pages the server uses.
+        .env("MIMALLOC_ALLOW_THP", "0")
         .envs(envs.iter().copied())
         .spawn()
         .expect("spawn the server binary");
