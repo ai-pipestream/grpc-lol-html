@@ -48,10 +48,12 @@ use tonic::{Request, Response, Status, Streaming};
 use tracing::Instrument;
 
 use crate::errors::HandlerStop;
-use crate::outbound::{self, Delivery, Outbound, OutboundStream, SendError};
+use crate::metrics::{Call, Metrics, Outcome};
+use crate::outbound::{self, Delivery, Outbound, OutboundStream};
 use crate::proto::v1 as pb;
 use crate::release::Releases;
 use crate::rules::{CompiledOptions, CompiledRule};
+use crate::sink::{Sink, TextBudget};
 use crate::{charset, convert, errors, rules};
 
 /// Largest single inbound chunk accepted, in bytes.
@@ -150,6 +152,7 @@ pub struct LolHtmlGrpc {
     memory_ceiling: usize,
     stream_permits: Arc<Semaphore>,
     pub(crate) unary_permits: Arc<Semaphore>,
+    metrics: Arc<Metrics>,
 }
 
 impl Default for LolHtmlGrpc {
@@ -171,6 +174,7 @@ impl LolHtmlGrpc {
             memory_ceiling: DEFAULT_MEMORY_CEILING_BYTES,
             stream_permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_STREAMS)),
             unary_permits: Arc::new(Semaphore::new(DEFAULT_MAX_CONCURRENT_STREAMS)),
+            metrics: Arc::default(),
         }
     }
 
@@ -228,6 +232,13 @@ impl LolHtmlGrpc {
         self.unary_permits = Arc::new(Semaphore::new(max));
         self
     }
+
+    /// Count this service's streams in `metrics`.
+    #[must_use]
+    pub fn with_metrics(mut self, metrics: Arc<Metrics>) -> Self {
+        self.metrics = metrics;
+        self
+    }
 }
 
 #[tonic::async_trait]
@@ -244,11 +255,13 @@ impl pb::lol_html_service_server::LolHtmlService for LolHtmlGrpc {
         let permit = Arc::clone(&self.stream_permits)
             .try_acquire_owned()
             .map_err(|_| {
+                self.metrics.rejected_at_cap();
                 Status::resource_exhausted(
                     "the server is at its concurrent stream limit; retry shortly",
                 )
             })?;
 
+        let mut call = Call::start(&self.metrics);
         let mut inbound = request.into_inner();
 
         // The options frame must arrive before anything is parsed, so every
@@ -263,11 +276,20 @@ impl pb::lol_html_service_server::LolHtmlService for LolHtmlGrpc {
         let first = tokio::time::timeout(first_frame_timeout, inbound.message())
             .await
             .map_err(|_| {
+                call.outcome = Outcome::of_silence(self.idle_timeout, self.upload_timeout);
                 Status::deadline_exceeded(format!(
                     "no `options` frame received within {} ms; the stream has been closed",
                     first_frame_timeout.as_millis()
                 ))
             })?;
+        // An upload that a cancelled call or a lost connection cut off looks
+        // like one that ended. Such a call is dropped at its next wait, which
+        // this is, and so counts as abandoned.
+        if !matches!(first, Ok(Some(_))) {
+            tokio::task::yield_now().await;
+        }
+        // Until the options are accepted, whatever ends the call is a refusal.
+        call.outcome = Outcome::Failed;
         let options = match first? {
             Some(pb::ExtractRequest {
                 frame: Some(pb::extract_request::Frame::Options(options)),
@@ -285,6 +307,7 @@ impl pb::lol_html_service_server::LolHtmlService for LolHtmlGrpc {
         };
 
         let compiled = rules::compile(&options, self.memory_ceiling)?;
+        call.outcome = Outcome::Abandoned;
         let (outbound, stream) = outbound::channel(self.outbound_buffer_bytes);
         let mut response = Response::new(stream);
         response.extensions_mut().insert(outbound.source());
@@ -298,7 +321,7 @@ impl pb::lol_html_service_server::LolHtmlService for LolHtmlGrpc {
         let span = tracing::info_span!("extract", rules = compiled.rules.len());
         tokio::spawn(
             async move {
-                let ending = drive(&mut inbound, compiled, &outbound, limits).await;
+                let ending = drive(&mut inbound, compiled, &outbound, limits, &mut call).await;
 
                 // Queued events are memory the stream slot accounts for, so
                 // the slot is held until the client has taken them, or has
@@ -317,7 +340,11 @@ impl pb::lol_html_service_server::LolHtmlService for LolHtmlGrpc {
                     }
                     Ending::NotReading | Ending::Gone => None,
                 };
+                if delivery == Some(Delivery::Gone) {
+                    call.outcome = Outcome::Abandoned;
+                }
                 if delivery == Some(Delivery::Stalled) {
+                    call.outcome = Outcome::NotReading;
                     tracing::warn!(
                         queued_bytes = outbound.queued_bytes(),
                         send_timeout_ms = limits.send_timeout.as_millis() as u64,
@@ -325,6 +352,7 @@ impl pb::lol_html_service_server::LolHtmlService for LolHtmlGrpc {
                     );
                     outbound.abort(not_reading(limits.send_timeout));
                 }
+                drop(call);
                 drop(permit);
 
                 // A client that reads only once its upload is finished cannot
@@ -416,6 +444,7 @@ async fn drive(
     compiled: CompiledOptions,
     outbound: &Outbound,
     limits: Limits,
+    call: &mut Call,
 ) -> Ending {
     let started_at = Instant::now();
     let counters: Vec<Arc<AtomicU64>> = compiled
@@ -429,10 +458,8 @@ async fn drive(
         outbound: outbound.clone(),
         send_timeout: limits.send_timeout,
         active_text_matches: Arc::new(AtomicUsize::new(0)),
-        text: Arc::new(TextBudget {
-            held: AtomicUsize::new(0),
-            limit: compiled.max_memory_bytes,
-        }),
+        text: Arc::new(TextBudget::new(compiled.max_memory_bytes, call.tally())),
+        tally: call.tally(),
     };
     // Counts what lol-html replaces with U+FFFD, so the trailer can say so.
     let mut charset = charset::Tracker::new(compiled.encoding.into());
@@ -472,6 +499,7 @@ async fn drive(
             // The client's own stream failed. There is no useful in-band
             // event for that; propagate the status and stop.
             Some(Err(status)) => {
+                call.outcome = Outcome::Failed;
                 outbound.fail(status);
                 return Ending::Early;
             }
@@ -485,6 +513,7 @@ async fn drive(
                     upload_timeout_ms = limits.upload_timeout.as_millis() as u64,
                     "upload ran past its timeout; ending the stream"
                 );
+                call.outcome = Outcome::UploadTimeout;
                 outbound.fail(Status::deadline_exceeded(format!(
                     "the upload did not finish within {} ms; the stream has been closed",
                     limits.upload_timeout.as_millis()
@@ -496,6 +525,7 @@ async fn drive(
                     idle_timeout_ms = limits.idle_timeout.as_millis() as u64,
                     "client went idle; ending the stream"
                 );
+                call.outcome = Outcome::IdleTimeout;
                 outbound.fail(Status::deadline_exceeded(format!(
                     "no document bytes received within {} ms; the stream has been closed",
                     limits.idle_timeout.as_millis()
@@ -507,6 +537,7 @@ async fn drive(
         let chunk = match frame {
             Some(pb::extract_request::Frame::Chunk(chunk)) => chunk,
             Some(pb::extract_request::Frame::Options(_)) => {
+                call.outcome = Outcome::Failed;
                 outbound.fail(Status::invalid_argument(
                     "`options` may only be sent once, as the first frame",
                 ));
@@ -522,6 +553,7 @@ async fn drive(
         }
 
         if chunk.len() > limits.max_chunk_bytes {
+            call.outcome = Outcome::Failed;
             outbound.fail(Status::invalid_argument(format!(
                 "chunk of {} bytes exceeds the {} byte limit; \
                  split the document into more, smaller chunks",
@@ -547,6 +579,7 @@ async fn drive(
         let (returned, tracked, written) = match releases.during(step).await {
             Ok(parsed) => parsed,
             Err(err) => {
+                call.outcome = Outcome::Failed;
                 parse_task_failed(outbound, &err);
                 return Ending::Early;
             }
@@ -556,12 +589,17 @@ async fn drive(
 
         if let Err(err) = written {
             if let Some(ending) = stopped_by_client(&err, outbound, limits, bytes_parsed) {
+                call.outcome = if ending == Ending::Gone {
+                    Outcome::Abandoned
+                } else {
+                    Outcome::NotReading
+                };
                 return ending;
             }
             // Events produced before the failure are still valid and were
             // paid for, so they stay queued ahead of the error. The failed
             // chunk itself is not counted: it was not parsed.
-            finish_with_error(
+            call.outcome = finish_with_error(
                 outbound,
                 &err,
                 &compiled,
@@ -574,6 +612,7 @@ async fn drive(
         }
 
         bytes_parsed += size;
+        call.parsed(size);
         idle_deadline = tokio::time::Instant::now() + limits.idle_timeout;
     }
 
@@ -582,6 +621,7 @@ async fn drive(
     let ended = match tokio::task::spawn_blocking(move || rewriter.end()).await {
         Ok(ended) => ended,
         Err(err) => {
+            call.outcome = Outcome::Failed;
             parse_task_failed(outbound, &err);
             return Ending::Complete;
         }
@@ -589,9 +629,14 @@ async fn drive(
 
     if let Err(err) = ended {
         if let Some(ending) = stopped_by_client(&err, outbound, limits, bytes_parsed) {
+            call.outcome = if ending == Ending::Gone {
+                Outcome::Abandoned
+            } else {
+                Outcome::NotReading
+            };
             return ending;
         }
-        finish_with_error(
+        call.outcome = finish_with_error(
             outbound,
             &err,
             &compiled,
@@ -614,6 +659,7 @@ async fn drive(
         encoding: charset.encoding_name().to_owned(),
     });
     outbound.push(finished);
+    call.outcome = Outcome::Finished;
     tracing::info!(
         bytes_parsed,
         matches,
@@ -726,7 +772,7 @@ fn finish_with_error(
     counters: &[Arc<AtomicU64>],
     charset: &charset::Tracker,
     started_at: &Instant,
-) {
+) -> Outcome {
     let event = if compiled.graceful_bail_out && errors::is_memory_limit(err) {
         pb::extract_response::Event::Finished(pb::ExtractFinished {
             bytes_parsed,
@@ -751,6 +797,11 @@ fn finish_with_error(
         duration_ms = started_at.elapsed().as_millis() as u64,
         "stream ended on a parse failure"
     );
+    if bailed_out {
+        Outcome::BailedOut
+    } else {
+        Outcome::Errored
+    }
 }
 
 /// Sum every rule's matches into one number, for the log line.
@@ -769,60 +820,6 @@ fn tally(compiled: &CompiledOptions, counters: &[Arc<AtomicU64>]) -> HashMap<Str
         *totals.entry(rule.id.clone()).or_insert(0) += counter.load(Ordering::Relaxed);
     }
     totals
-}
-
-/// Where the handlers put events: the call's outbound queue, waiting up to
-/// the send timeout for room, plus the count of text held for reassembly.
-#[derive(Clone)]
-struct Sink {
-    outbound: Outbound,
-    send_timeout: Duration,
-    text: Arc<TextBudget>,
-    active_text_matches: Arc<AtomicUsize>,
-}
-
-impl Sink {
-    /// Queue one event, or stop the parse if it can no longer be delivered.
-    ///
-    /// Runs on the blocking pool, inside `write()`: waiting here for room is
-    /// what holds the parse still for a slow client.
-    fn emit(&self, event: pb::extract_response::Event) -> lol_html::HandlerResult {
-        let response = pb::ExtractResponse { event: Some(event) };
-        self.outbound
-            .send_blocking(response, self.send_timeout)
-            .map_err(|err| {
-                match err {
-                    SendError::Closed => HandlerStop::ClientGone,
-                    SendError::Stalled { queued_bytes } => HandlerStop::NotReading { queued_bytes },
-                }
-                .into()
-            })
-    }
-}
-
-/// Text reassembly and match-stack storage across one call's handlers, counted against the
-/// call's memory limit.
-///
-/// lol-html's own limit cannot see this text. lol-html streams text out in
-/// pieces precisely so that it never holds a whole node; the server holds it
-/// instead, and without a count of its own one long text node, or one copy
-/// per text rule, would grow without bound.
-struct TextBudget {
-    held: AtomicUsize,
-    limit: usize,
-}
-
-impl TextBudget {
-    /// Count `bytes` more text as held, reporting whether that stays within
-    /// the limit. Over it the parse ends, so the count is not rolled back.
-    fn hold(&self, bytes: usize) -> bool {
-        self.held.fetch_add(bytes, Ordering::Relaxed) + bytes <= self.limit
-    }
-
-    /// Stop counting `bytes` of text that has left the handler.
-    fn release(&self, bytes: usize) {
-        self.held.fetch_sub(bytes, Ordering::Relaxed);
-    }
 }
 
 /// Assemble the rewriter settings from a validated request.
@@ -916,7 +913,7 @@ fn element_handlers(
                     let growth = (capacity - stack.capacity()) * std::mem::size_of::<u64>();
                     if !sink.text.hold(growth) {
                         return Err(HandlerStop::MatchStateOverLimit {
-                            limit_bytes: sink.text.limit,
+                            limit_bytes: sink.text.limit(),
                         }
                         .into());
                     }
@@ -1150,7 +1147,7 @@ fn text_handler(
             // limit is never made.
             if !sink.text.hold(piece.len()) {
                 return Err(HandlerStop::TextOverLimit {
-                    limit_bytes: sink.text.limit,
+                    limit_bytes: sink.text.limit(),
                 }
                 .into());
             }

@@ -4,12 +4,20 @@ name: Publish Images
 # docker.io/pipestreamai. Every push to master republishes :latest.
 # A push of a v<version> tag (the fleet release, cut on master) publishes
 # :<version> beside :latest; so does a manual dispatch with a version
-# input. Docker Hub credentials come from the DOCKER_USER / DOCKER_TOKEN
+# input, for the commit that has that tag. Docker Hub credentials come from the DOCKER_USER / DOCKER_TOKEN
 # org secrets.
 #
-# Multi-arch (amd64 + arm64): the runtime base (dhi.io/debian-base) and the
-# viewer base (dhi.io/node) are both published for the two platforms, and
-# the Rust build runs under QEMU for the arm64 leg.
+# A push to master that changes only documentation publishes nothing: the images
+# would be the same as the ones already there.
+#
+# Each platform is built on a runner of its own kind, because the arm64 build
+# takes several times as long under emulation. Both images are pushed
+# by digest there, which gives them no name. Only when both platforms are
+# built, and the tests in the service's build passed on both, does the
+# `publish` job name them, so a failure leaves the old images in place. A run
+# that is overtaken by newer code on master leaves :latest to that code's run. The
+# `publish` jobs run one after the other, so none names an image after another
+# has looked.
 on:
   push:
     branches: [master]
@@ -17,37 +25,45 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Extra version tag (for example 0.1.0); optional'
+        description: 'Extra version (for example 0.1.0) whose tag v0.1.0 is at this commit; optional'
         required: false
         type: string
 
+permissions:
+  contents: read
+
+env:
+  SERVICE: docker.io/pipestreamai/grpc-lol-html
+  VIEWER: docker.io/pipestreamai/grpc-lol-html-ui
+
 jobs:
-  publish:
+  # Says whether the push is more than documentation. A tag and a manual run
+  # have nothing to compare with and always publish.
+  changes:
+    if: ${{ github.server_url == 'https://github.com' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read # To find the last run that published.
+    outputs:
+      image: ${{ steps.changes.outputs.image }}
+      version: ${{ steps.version.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-      - name: Log in to Docker Hub (docker.io)
-        uses: docker/login-action@v3
-        with:
-          registry: docker.io
-          username: ${{ secrets.DOCKER_USER }}
-          password: ${{ secrets.DOCKER_TOKEN }}
-      - name: Log in to Docker Hardened Images (dhi.io)
-        uses: docker/login-action@v3
-        with:
-          registry: dhi.io
-          username: ${{ secrets.DOCKER_USER }}
-          password: ${{ secrets.DOCKER_TOKEN }}
-      # The version reaches the script through the environment, never through
-      # `${{ }}` interpolation into it: an interpolated input is pasted into
-      # the script before the shell parses it, so a crafted value runs as
-      # code in a job holding the Docker Hub token. It is then held to a
-      # semantic version that is also a valid image tag (no `+` build
-      # metadata) before it goes anywhere near a tag list.
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Look for changes that are not documentation
+        id: changes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BEFORE: ${{ github.event.before }}
+        run: |
+          set -euo pipefail
+          base=
+          if [ "$GITHUB_EVENT_NAME" = push ] && [ "$GITHUB_REF_TYPE" = branch ]; then
+            # Not only the push before this one, whose own run may have failed.
+            base=$(gh run list --workflow publish.yml --event push --branch "$GITHUB_REF_NAME" \
+              --status success --limit 1 --json headSha --jq '.[].headSha')
+          fi
+          scripts/ci-plan.sh image "$base" "$BEFORE" >> "$GITHUB_OUTPUT"
       - name: Resolve the version
         id: version
         shell: bash
@@ -63,12 +79,109 @@ jobs:
             echo "::error::version '$version' is not a semantic version such as 0.3.0"
             exit 1
           fi
+          if [ -n "$version" ]; then scripts/ci-plan.sh version "$version"; fi
           echo "version=$version" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: changes
+    if: ${{ needs.changes.outputs.image == 'true' }}
+    name: Build ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      matrix:
+        include:
+          - platform: linux/amd64
+            runner: ubuntu-latest
+            arch: amd64
+          - platform: linux/arm64
+            runner: ubuntu-24.04-arm
+            arch: arm64
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Log in to Docker Hub (docker.io)
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKER_USER }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+      - name: Log in to Docker Hardened Images (dhi.io)
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: dhi.io
+          username: ${{ secrets.DOCKER_USER }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+      - name: Build and push the service image, without a name
+        id: service
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          sbom: false
+          outputs: type=image,name=${{ env.SERVICE }},push-by-digest=true,name-canonical=true,push=true
+      - name: Build and push the viewer image, without a name
+        id: viewer
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6
+        with:
+          context: .
+          file: demos/node-client/Dockerfile
+          platforms: ${{ matrix.platform }}
+          provenance: false
+          sbom: false
+          outputs: type=image,name=${{ env.VIEWER }},push-by-digest=true,name-canonical=true,push=true
+      - name: Record the digests
+        env:
+          SERVICE_DIGEST: ${{ steps.service.outputs.digest }}
+          VIEWER_DIGEST: ${{ steps.viewer.outputs.digest }}
+          ARCH: ${{ matrix.arch }}
+        run: |
+          set -euo pipefail
+          mkdir "$RUNNER_TEMP/digests"
+          printf '%s' "$SERVICE_DIGEST" > "$RUNNER_TEMP/digests/service-$ARCH"
+          printf '%s' "$VIEWER_DIGEST" > "$RUNNER_TEMP/digests/viewer-$ARCH"
+      - name: Hand the digests to the publish job
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: digests-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests/
+          if-no-files-found: error
+          overwrite: true # A run that is started again replaces its own.
+          retention-days: 1
+
+  publish:
+    needs: [changes, build]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: publish-names
+      queue: max
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Collect the digests
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digests-*
+          merge-multiple: true
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3
+      - name: Log in to Docker Hub (docker.io)
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
+        with:
+          registry: docker.io
+          username: ${{ secrets.DOCKER_USER }}
+          password: ${{ secrets.DOCKER_TOKEN }}
+      - name: Look for newer code on master
+        id: newer
+        env:
+          MAIN: master
+        run: scripts/ci-plan.sh latest >> "$GITHUB_OUTPUT"
       - name: Compute tags
         id: tags
         shell: bash
         env:
-          VERSION: ${{ steps.version.outputs.version }}
+          VERSION: ${{ needs.changes.outputs.version }}
         run: |
           svc="docker.io/pipestreamai/grpc-lol-html:latest"
           ui="docker.io/pipestreamai/grpc-lol-html-ui:latest"
@@ -82,22 +195,28 @@ jobs:
           fi
           echo "svc=$svc" >> "$GITHUB_OUTPUT"
           echo "ui=$ui" >> "$GITHUB_OUTPUT"
-      - name: Build and push the service image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          platforms: linux/amd64,linux/arm64
-          push: true
-          provenance: false
-          sbom: false
-          tags: ${{ steps.tags.outputs.svc }}
-      - name: Build and push the viewer image
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          file: demos/node-client/Dockerfile
-          platforms: linux/amd64,linux/arm64
-          push: true
-          provenance: false
-          sbom: false
-          tags: ${{ steps.tags.outputs.ui }}
+      - name: Name the images
+        env:
+          VERSION: ${{ needs.changes.outputs.version }}
+          SERVICE_TAGS: ${{ steps.tags.outputs.svc }}
+          VIEWER_TAGS: ${{ steps.tags.outputs.ui }}
+          LATEST: ${{ steps.newer.outputs.latest }}
+        run: |
+          set -euo pipefail
+          # The tag may have been moved since this run began.
+          if [ -n "$VERSION" ]; then scripts/ci-plan.sh version "$VERSION"; fi
+          cd "$RUNNER_TEMP/digests"
+          name() { # REPOSITORY IMAGE TAGS
+            IFS=, read -ra all <<< "$3"
+            local tags=()
+            for tag in "${all[@]}"; do
+              if [ "$LATEST" = true ] || [ "$tag" != "$1:latest" ]; then tags+=("$tag"); fi
+            done
+            if [ ${#tags[@]} = 0 ]; then echo "$1: left to the newer run"; return; fi
+            docker buildx imagetools create "${tags[@]/#/--tag=}" \
+              "$1@$(cat "$2-amd64")" "$1@$(cat "$2-arm64")"
+            docker buildx imagetools inspect --raw "${tags[0]}" | jq --exit-status \
+              '[.manifests[].platform | .os + "/" + .architecture] | sort == ["linux/amd64", "linux/arm64"]'
+          }
+          name "$SERVICE" service "$SERVICE_TAGS"
+          name "$VIEWER" viewer "$VIEWER_TAGS"

@@ -33,9 +33,14 @@
 //!   `Extract` streams, and one of the same size on `ValidateSelectors` and
 //!   `GetServiceInfo` calls together; calls past the cap fail fast with
 //!   `RESOURCE_EXHAUSTED` (default: 64).
+//! - `GRPC_LOL_HTML_METRICS_INTERVAL_SECS` — how often the process counters
+//!   are logged, see [`grpc_lol_html::metrics`] (default: 60).
 //!
 //! Logging goes through `tracing`: `RUST_LOG` selects the filter
-//! (default `info`). The line at startup has the sum of the configured
+//! (default `info`). A thread of its own writes the lines, so that a reader
+//! of the log who stops cannot stop a call: up to [`LOG_LINES`] wait, further
+//! ones are dropped and counted, and a server that is stopped waits a second
+//! for the reader. The line at startup has the sum of the configured
 //! limits over all streams, to size a host by.
 //!
 //! Parsing runs on tokio's blocking pool, one chunk per task, and a stream
@@ -43,13 +48,18 @@
 //! of 512 threads sits well above the default stream cap, so it is left
 //! alone; raise it only alongside a stream cap in the hundreds.
 
+use std::sync::Arc;
 use std::time::Duration;
 
 use tonic::transport::Server;
 
 use grpc_lol_html::LolHtmlGrpc;
 use grpc_lol_html::limits::CallLimits;
+use grpc_lol_html::metrics::{self, Metrics};
 use grpc_lol_html::proto::v1 as pb;
+
+mod log;
+use log::Log;
 
 /// The per-event allocation rate here is high — several heap objects per
 /// matched element, none of them retained — so the global allocator is on the
@@ -83,6 +93,9 @@ const DEFAULT_WINDOW_BYTES: u32 = 4 * 1024 * 1024;
 /// The largest request the health and reflection services take. Theirs hold a
 /// name, and nothing counts or times these calls.
 const SMALL_MESSAGE_BYTES: usize = 16 * 1024;
+
+/// Seconds between two lines with the process counters.
+const DEFAULT_METRICS_INTERVAL_SECS: usize = 60;
 
 /// The largest window HTTP/2 allows.
 const MAX_WINDOW_BYTES: u32 = (1 << 31) - 1;
@@ -121,16 +134,34 @@ fn window_size(name: &str, bytes: usize) -> Result<u32, String> {
         .ok_or_else(|| format!("{name}={bytes} is larger than HTTP/2 allows ({MAX_WINDOW_BYTES})"))
 }
 
+/// Log lines that may wait for a reader. At the default level a line is a few
+/// hundred bytes.
+const LOG_LINES: usize = 1024;
+
+/// How long a server that is stopped waits for the reader of its log.
+const LOG_AT_EXIT: Duration = Duration::from_secs(1);
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let log = Log::start(LOG_LINES, std::io::stdout())?;
     // `RUST_LOG` drives the filter when set; the default is `info`, which is
     // one line per finished stream plus lifecycle events.
+    let lines = log.clone();
     tracing_subscriber::fmt()
+        .with_writer(move || lines.clone())
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
 
+    let served = run(&log);
+    // Lines that nobody read by then are lost. Saying so on the standard error
+    // could wait for the same reader.
+    log.finish(LOG_AT_EXIT);
+    served
+}
+
+fn run(log: &Log) -> Result<(), Box<dyn std::error::Error>> {
     let workers = env_usize(
         "GRPC_LOL_HTML_WORKERS",
         std::thread::available_parallelism().map_or(4, usize::from),
@@ -141,10 +172,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .worker_threads(workers)
         .build()?;
 
-    runtime.block_on(serve())
+    runtime.block_on(serve(log.clone()))
 }
 
-async fn serve() -> Result<(), Box<dyn std::error::Error>> {
+async fn serve(log: Log) -> Result<(), Box<dyn std::error::Error>> {
     let addr = std::env::var("GRPC_LOL_HTML_ADDR")
         .unwrap_or_else(|_| DEFAULT_ADDR.to_string())
         .parse()?;
@@ -173,7 +204,14 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         grpc_lol_html::service::DEFAULT_MAX_CONCURRENT_STREAMS,
     )?;
 
+    let metrics = Arc::new(Metrics::default());
+    let metrics_interval = env_usize(
+        "GRPC_LOL_HTML_METRICS_INTERVAL_SECS",
+        DEFAULT_METRICS_INTERVAL_SECS,
+    )?;
+
     let grpc = LolHtmlGrpc::new()
+        .with_metrics(Arc::clone(&metrics))
         .with_max_chunk_bytes(limits.chunk)
         .with_idle_timeout(Duration::from_millis(env_usize(
             "GRPC_LOL_HTML_IDLE_TIMEOUT_MS",
@@ -214,6 +252,11 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         configured_limits_bytes = limits.total(streams),
         "grpc-lol-html listening"
     );
+    metrics::spawn_reporter(
+        &metrics,
+        Duration::from_secs(metrics_interval as u64),
+        move || log.lost(),
+    );
     Server::builder()
         .tcp_nodelay(true)
         .tcp_keepalive(Some(Duration::from_secs(60)))
@@ -227,6 +270,7 @@ async fn serve() -> Result<(), Box<dyn std::error::Error>> {
         .add_service(health)
         .serve_with_shutdown(addr, shutdown_signal())
         .await?;
+    tracing::info!("{}", metrics.snapshot());
     tracing::info!("grpc-lol-html shut down");
     Ok(())
 }

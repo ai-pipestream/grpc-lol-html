@@ -1,17 +1,72 @@
 name: Rust
 
+# scripts/ci-plan.sh says how much of this a change needs: a pull request into
+# develop is only compiled, and the tests and the image run on develop.
 on:
   push:
-    branches: [master]
+    branches: [master, develop]
   pull_request:
+    # edited: one that is moved to another base needs another plan.
+    types: [opened, synchronize, reopened, ready_for_review, edited]
+  workflow_dispatch:
 
-# A newer push to a pull request replaces the run it supersedes.
+# A newer push replaces the run it supersedes. Not on master.
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/master' }}
 
 jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      compile: ${{ steps.plan.outputs.compile }}
+      tests: ${{ steps.plan.outputs.tests }}
+      image: ${{ steps.plan.outputs.image }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          fetch-depth: 2 # The plan compares a merge with its parents.
+      - name: Test the plan's script
+        run: scripts/test/ci-plan-test.sh
+      - name: Decide what runs
+        id: plan
+        env:
+          MAIN: master
+          EVENT: ${{ github.event_name }}
+          SERVER_URL: ${{ github.server_url }}
+          REF_NAME: ${{ github.ref_name }}
+          BEFORE: ${{ github.event.before }}
+          DRAFT: ${{ github.event.pull_request.draft }}
+          BASE_REF: ${{ github.event.pull_request.base.ref }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          SAME_REPO: ${{ github.event.pull_request.head.repo.full_name == github.repository }}
+        shell: bash # With pipefail, so that a plan that fails is not an empty one.
+        run: scripts/ci-plan.sh | tee -a "$GITHUB_OUTPUT"
+
+  compile:
+    needs: plan
+    if: ${{ needs.plan.outputs.compile == 'true' }}
+    runs-on: ubuntu-latest
+    container:
+      image: dhi.io/rust:1-dev
+      credentials:
+        username: ${{ secrets.DOCKER_USER }}
+        password: ${{ secrets.DOCKER_TOKEN }}
+    steps:
+      - name: Install job tooling
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl git nodejs
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - name: Compile the server and its tests
+        run: cargo check --locked --all-targets --all-features
+
   rust:
+    needs: plan
+    if: ${{ needs.plan.outputs.tests == 'true' }}
     runs-on: ubuntu-latest
     # Docker Hardened Images Rust toolchain, the family the Dockerfile builds
     # from. dhi.io signs in with the Docker Hub org credentials.
@@ -61,6 +116,8 @@ jobs:
         cargo clippy --all-targets --all-features -- -Dwarnings
 
   proto:
+    needs: plan
+    if: ${{ needs.plan.outputs.tests == 'true' }}
     runs-on: ubuntu-latest
     # Docker Hardened Images Rust toolchain, the family the Dockerfile builds
     # from. dhi.io signs in with the Docker Hub org credentials.
