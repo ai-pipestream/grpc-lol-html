@@ -521,7 +521,10 @@ async fn a_log_that_nobody_reads_holds_up_no_call() {
 async fn a_log_that_nobody_reads_does_not_keep_the_server_from_stopping() {
     let (mut child, addr, reader) = server_with_an_unread_log().await;
     let seen = tokio::time::timeout(LONG, events_of_calls(addr, 1100)).await;
-    let asked = Command::new("kill").arg(child.id().to_string()).status();
+    // The shell's own `kill`: not every machine has the program.
+    let asked = Command::new("sh")
+        .args(["-c", &format!("kill {}", child.id())])
+        .status();
     let mut ended = None;
     for _ in 0..200 {
         ended = child.try_wait().expect("the server's state");
@@ -534,7 +537,7 @@ async fn a_log_that_nobody_reads_does_not_keep_the_server_from_stopping() {
     let _ = child.wait();
     drop(reader);
     assert!(seen.expect("in time").expect("the calls are served") > 1);
-    assert!(asked.expect("kill runs").success());
+    assert!(asked.expect("the shell runs").success());
     let ended = ended.expect("the server stops within ten seconds");
     assert!(ended.success(), "{ended:?}");
 }
