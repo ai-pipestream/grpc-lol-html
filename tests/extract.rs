@@ -146,6 +146,33 @@ async fn extract(
     Ok(events)
 }
 
+/// Call a server whose stream slots are all taken until it accepts a call,
+/// which is when one has come back.
+///
+/// How soon that is depends on the machine as much as on the server, so a
+/// test that cares how long the slot was held times it from an event it can
+/// see. The limit here is for a slot that is never given back. It sits below
+/// the server's default timeouts, so a slot that only one of those would free
+/// does not pass for one that was given back.
+async fn slot_comes_back(client: &LolHtmlServiceClient<Channel>) {
+    let accepted = async {
+        loop {
+            match extract(client, b"<a x=\"1\">", every_anchor(), 64).await {
+                Ok(events) => break events,
+                Err(status) => assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}"),
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    };
+    let events = tokio::time::timeout(std::time::Duration::from_secs(30), accepted)
+        .await
+        .expect("the slot should come back");
+    assert!(matches!(
+        events.last().and_then(|e| e.event.as_ref()),
+        Some(Event::Finished(_))
+    ));
+}
+
 /// Run a fixture file through `Extract`.
 async fn extract_file(
     client: &LolHtmlServiceClient<Channel>,
@@ -1771,34 +1798,10 @@ async fn streams_past_the_concurrency_cap_fail_fast() {
     assert_eq!(err.code(), Code::ResourceExhausted);
 
     // Once the first stream is gone the permit comes back, so a retry works.
-    // The release happens in the driver task, hence the brief grace period.
+    // The release happens in the driver task, a moment after the stream ends.
     drop(first);
     drop(tx);
-    let mut reopened = None;
-    for _ in 0..50 {
-        match client
-            .extract(tokio_stream::iter(vec![
-                pb::ExtractRequest {
-                    frame: Some(pb::extract_request::Frame::Options(everything())),
-                },
-                pb::ExtractRequest {
-                    frame: Some(pb::extract_request::Frame::Chunk(b"<p>back</p>".to_vec())),
-                },
-            ]))
-            .await
-        {
-            Ok(response) => {
-                reopened = Some(response);
-                break;
-            }
-            Err(status) => assert_eq!(status.code(), Code::ResourceExhausted),
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(
-        reopened.is_some(),
-        "the permit should be released when the first stream ends"
-    );
+    slot_comes_back(&client).await;
 }
 
 // ---------------------------------------------------------------------------
@@ -2020,11 +2023,12 @@ async fn a_call_that_never_sends_options_gives_its_slot_back() {
 /// starve the other of data, which is HTTP/2's doing and not the server's.
 #[tokio::test]
 async fn a_client_that_never_reads_gives_its_stream_slot_back() {
+    let send_timeout = std::time::Duration::from_millis(200);
     let addr = serve(
         LolHtmlGrpc::new()
             .with_max_concurrent_streams(1)
             .with_outbound_buffer_bytes(16 * 1024)
-            .with_send_timeout(std::time::Duration::from_millis(200))
+            .with_send_timeout(send_timeout)
             .into_service(),
     )
     .await;
@@ -2035,33 +2039,19 @@ async fn a_client_that_never_reads_gives_its_stream_slot_back() {
     // every buffer between the parse and a client that is not reading.
     let mut frames = vec![options_frame(every_anchor())];
     frames.extend(anchors(512 * 1024).chunks(64 * 1024).map(chunk_frame));
+    let opening = std::time::Instant::now();
     let unread = stuck
         .extract(tokio_stream::iter(frames))
         .await
         .expect("the first call opens")
         .into_inner();
 
-    let refused = extract(&client, b"<a>", every_anchor(), 64)
-        .await
-        .expect_err("the only slot is taken");
-    assert_eq!(refused.code(), Code::ResourceExhausted);
-
-    let mut accepted = None;
-    for _ in 0..100 {
-        match extract(&client, b"<a x=\"1\">", every_anchor(), 64).await {
-            Ok(events) => {
-                accepted = Some(events);
-                break;
-            }
-            Err(status) => assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}"),
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-    }
-    let events = accepted.expect("the slot should come back once the first client stopped reading");
-    assert!(matches!(
-        events.last().and_then(|e| e.event.as_ref()),
-        Some(Event::Finished(_))
-    ));
+    slot_comes_back(&client).await;
+    let held = opening.elapsed();
+    assert!(
+        held >= send_timeout,
+        "the slot was given away after {held:?}, before the send timeout had passed"
+    );
     drop(unread);
 }
 
@@ -2076,9 +2066,12 @@ async fn a_client_that_never_reads_gives_its_stream_slot_back() {
 /// accepted once the send timeout has passed, and the first client, when it
 /// does read, finds the call ended rather than its discarded events.
 ///
-/// The second client tries halfway through the send timeout, by when the
-/// parse of a few thousand elements has long finished, so the refusal is the
-/// wait's and not the parse's.
+/// The send timeout starts when the parse has ended and the client could have
+/// read what it was last sent, half a second of reading here. The test sees
+/// neither, but neither comes before the end of the upload. So the hold is
+/// timed from there, where it can only read longer than it was: a slot that
+/// comes back sooner than the send timeout was not held for the wait, however
+/// slow the machine is.
 #[tokio::test]
 async fn a_client_that_never_reads_its_result_gives_the_slot_back_after_the_parse() {
     let send_timeout = std::time::Duration::from_millis(400);
@@ -2098,33 +2091,24 @@ async fn a_client_that_never_reads_its_result_gives_the_slot_back_after_the_pars
     // buffer, so the parse never waits.
     let mut frames = vec![options_frame(every_anchor())];
     frames.extend(anchors(40 * 1024).chunks(16 * 1024).map(chunk_frame));
+    let (tx, rx) = tokio::sync::mpsc::channel(frames.len());
+    for frame in frames {
+        tx.send(frame).await.unwrap();
+    }
     let mut unread = stuck
-        .extract(tokio_stream::iter(frames))
+        .extract(tokio_stream::wrappers::ReceiverStream::new(rx))
         .await
         .expect("the first call opens")
         .into_inner();
 
-    tokio::time::sleep(send_timeout / 2).await;
-    let refused = extract(&client, b"<a>", every_anchor(), 64)
-        .await
-        .expect_err("the slot is held while the result waits for the client");
-    assert_eq!(refused.code(), Code::ResourceExhausted);
-
-    let started = std::time::Instant::now();
-    let mut accepted = false;
-    while started.elapsed() < std::time::Duration::from_secs(1) {
-        match extract(&client, b"<a x=\"1\">", every_anchor(), 64).await {
-            Ok(_) => {
-                accepted = true;
-                break;
-            }
-            Err(status) => assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}"),
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    let uploaded = std::time::Instant::now();
+    drop(tx);
+    slot_comes_back(&client).await;
+    let held = uploaded.elapsed();
     assert!(
-        accepted,
-        "the slot should come back within a second of the send timeout"
+        held >= send_timeout,
+        "the slot was given away {held:?} after the upload ended, while the result \
+         still waited for the client"
     );
 
     let mut events = 0;
@@ -2136,6 +2120,11 @@ async fn a_client_that_never_reads_its_result_gives_the_slot_back_after_the_pars
         }
     };
     assert_eq!(status.code(), Code::ResourceExhausted, "{status:?}");
+    assert!(
+        status.message().contains("took no responses for 400 ms"),
+        "the send timeout should be what ended the call: {}",
+        status.message()
+    );
     assert!(
         events < 40 * 1024 / 9,
         "only what the transport already held should arrive, got {events} events"
