@@ -8,7 +8,7 @@
   checked that those tests really exercise the function and its edge cases.
 - A pull request with green checks, two real reviews and no open finding goes
   straight into master, and master is merged into `develop` afterwards. It gets the
-  whole CI. It needs no new run when its last one is recent and main has hardly
+  whole CI. It needs no new run when its last one is recent and master has hardly
   changed since.
 - `develop`, which is based on master, is for changes that need testing together.
 - A pull request that is ready is merged into one of the two. Whoever merges it
@@ -19,7 +19,7 @@
 - The merged version on `develop` gets two to three review passes, by how
   complex it is, from different reviewers who did not write it. They are posted
   on the pull request from `develop` to master. It is merged with two `PASS`
-  verdicts at its head, no unresolved `BLOCK`, and green checks. If main has
+  verdicts at its head, no unresolved `BLOCK`, and green checks. If master has
   something that `develop` lacks, it is merged into `develop` first. Afterwards
   `develop` is brought up to master.
 - Dependency bumps keep the rule that gRParse's `AGENTS.md` gives for them.

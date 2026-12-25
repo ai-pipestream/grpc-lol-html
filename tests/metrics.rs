@@ -202,6 +202,16 @@ async fn a_call_ended_with_a_status_counts_why() {
             idle,
         ),
         (
+            "no options, and the upload has less time than a silence",
+            service().with_upload_timeout(SHORT),
+            vec![],
+            Code::DeadlineExceeded,
+            Snapshot {
+                streams_upload_timeout: 1,
+                ..failed
+            },
+        ),
+        (
             "an upload that goes on",
             service().with_upload_timeout(SHORT),
             vec![options()],
@@ -308,6 +318,78 @@ async fn a_client_that_hangs_up_is_no_failure() {
         let counted = call.counted().await;
         assert_eq!(counted.streams_abandoned, 1, "{counted:?}");
         assert_eq!(counted.streams_failed + counted.streams_finished, 0);
+    }
+}
+
+/// Before its options, a client that hangs up and one that closes its upload
+/// look the same to the handler.
+#[test]
+fn a_client_that_hangs_up_before_its_options_is_no_failure() {
+    #[derive(Debug, Clone, Copy)]
+    enum Client {
+        CancelsItsCall,
+        LosesItsConnection,
+        ClosesItsUpload,
+    }
+    let runtime = || {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap()
+    };
+    let server = runtime();
+    for client in [
+        Client::CancelsItsCall,
+        Client::LosesItsConnection,
+        Client::ClosesItsUpload,
+    ] {
+        let metrics = Arc::new(Metrics::default());
+        let addr = server.block_on(serve(
+            service().with_metrics(Arc::clone(&metrics)).into_service(),
+        ));
+        let counted = |done: fn(&Snapshot) -> bool| {
+            let started = Instant::now();
+            loop {
+                let now = metrics.snapshot();
+                if done(&now) {
+                    return now;
+                }
+                assert!(started.elapsed() < Duration::from_secs(20), "{client:?}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+        // The connection lives in this runtime and goes with it.
+        let mut home = Some(runtime());
+        let (upload, requests) = mpsc::channel(1);
+        let call = home.as_ref().unwrap().spawn(async move {
+            let mut client = connect_with_window(addr, 64 * 1024).await;
+            let answer = client.extract(ReceiverStream::new(requests)).await;
+            (client, answer)
+        });
+        counted(|now| now.streams_started == 1);
+        std::thread::sleep(SHORT);
+        let mut expected = one_started();
+        match client {
+            Client::CancelsItsCall => {
+                call.abort();
+                expected.streams_abandoned = 1;
+            }
+            Client::LosesItsConnection => {
+                home = None;
+                expected.streams_abandoned = 1;
+            }
+            Client::ClosesItsUpload => {
+                drop(upload);
+                let (_client, answer) = home.as_ref().unwrap().block_on(call).unwrap();
+                let status = answer.expect_err("no options came");
+                assert_eq!(status.code(), Code::InvalidArgument);
+                expected.streams_failed = 1;
+            }
+        }
+        let ended = counted(|now| now.streams_failed + now.streams_abandoned > 0);
+        assert_eq!(ended, expected, "{client:?}");
+        drop(home);
     }
 }
 
