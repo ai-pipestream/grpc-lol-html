@@ -276,30 +276,35 @@ impl pb::lol_html_service_server::LolHtmlService for LolHtmlGrpc {
         let first = tokio::time::timeout(first_frame_timeout, inbound.message())
             .await
             .map_err(|_| {
-                call.outcome = Outcome::IdleTimeout;
+                call.outcome = Outcome::of_silence(self.idle_timeout, self.upload_timeout);
                 Status::deadline_exceeded(format!(
                     "no `options` frame received within {} ms; the stream has been closed",
                     first_frame_timeout.as_millis()
                 ))
             })?;
+        // An upload that a cancelled call or a lost connection cut off looks
+        // like one that ended. Such a call is dropped at its next wait, which
+        // this is, and so counts as abandoned.
+        if !matches!(first, Ok(Some(_))) {
+            tokio::task::yield_now().await;
+        }
         // Until the options are accepted, whatever ends the call is a refusal.
         call.outcome = Outcome::Failed;
-        let options =
-            match first.inspect_err(|status| call.outcome = Outcome::of_upload_error(status))? {
-                Some(pb::ExtractRequest {
-                    frame: Some(pb::extract_request::Frame::Options(options)),
-                }) => options,
-                Some(_) => {
-                    return Err(Status::invalid_argument(
-                        "the first frame must carry `options`",
-                    ));
-                }
-                None => {
-                    return Err(Status::invalid_argument(
-                        "the request stream closed before sending `options`",
-                    ));
-                }
-            };
+        let options = match first? {
+            Some(pb::ExtractRequest {
+                frame: Some(pb::extract_request::Frame::Options(options)),
+            }) => options,
+            Some(_) => {
+                return Err(Status::invalid_argument(
+                    "the first frame must carry `options`",
+                ));
+            }
+            None => {
+                return Err(Status::invalid_argument(
+                    "the request stream closed before sending `options`",
+                ));
+            }
+        };
 
         let compiled = rules::compile(&options, self.memory_ceiling)?;
         call.outcome = Outcome::Abandoned;
@@ -494,7 +499,7 @@ async fn drive(
             // The client's own stream failed. There is no useful in-band
             // event for that; propagate the status and stop.
             Some(Err(status)) => {
-                call.outcome = Outcome::of_upload_error(&status);
+                call.outcome = Outcome::Failed;
                 outbound.fail(status);
                 return Ending::Early;
             }

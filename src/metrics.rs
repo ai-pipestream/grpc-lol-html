@@ -15,8 +15,6 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Duration;
 
-use tonic::{Code, Status};
-
 /// How an `Extract` call ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Outcome {
@@ -39,13 +37,13 @@ pub enum Outcome {
 }
 
 impl Outcome {
-    /// For a request stream that ended in `status` rather than with a frame.
-    /// A client that cancels its call shows up as one.
-    pub fn of_upload_error(status: &Status) -> Self {
-        if status.code() == Code::Cancelled {
-            Self::Abandoned
+    /// For a call that sent nothing until the shorter of its two timeouts,
+    /// for a silence and for the whole upload, ended it.
+    pub fn of_silence(idle_timeout: Duration, upload_timeout: Duration) -> Self {
+        if idle_timeout < upload_timeout {
+            Self::IdleTimeout
         } else {
-            Self::Failed
+            Self::UploadTimeout
         }
     }
 }
@@ -108,20 +106,25 @@ impl Metrics {
     }
 
     /// Read every counter.
+    ///
+    /// A call counts its start, then its ending, then the reason, and they are
+    /// read the other way around: a snapshot taken meanwhile never has more
+    /// endings than starts, or more of a reason than of its ending.
     #[must_use]
     pub fn snapshot(&self) -> Snapshot {
-        let read = |counter: &AtomicU64| counter.load(Ordering::Relaxed);
+        let read = |counter: &AtomicU64| counter.load(Ordering::Acquire);
+        // The fields of a struct literal are read in the order written here.
         Snapshot {
-            streams_started: read(&self.streams_started),
-            streams_finished: read(&self.streams_finished),
-            streams_errored: read(&self.streams_errored),
-            streams_failed: read(&self.streams_failed),
-            streams_abandoned: read(&self.streams_abandoned),
-            streams_rejected_at_cap: read(&self.streams_rejected_at_cap),
             streams_idle_timeout: read(&self.streams_idle_timeout),
             streams_upload_timeout: read(&self.streams_upload_timeout),
             streams_not_reading: read(&self.streams_not_reading),
             bail_outs: read(&self.bail_outs),
+            streams_finished: read(&self.streams_finished),
+            streams_errored: read(&self.streams_errored),
+            streams_failed: read(&self.streams_failed),
+            streams_abandoned: read(&self.streams_abandoned),
+            streams_started: read(&self.streams_started),
+            streams_rejected_at_cap: read(&self.streams_rejected_at_cap),
             bytes_parsed: read(&self.bytes_parsed),
             events_out: read(&self.events_out),
             text_held_peak_bytes: self.text_held_peak_bytes.load(Ordering::Relaxed),
@@ -139,9 +142,9 @@ impl Metrics {
             Outcome::NotReading => (&self.streams_failed, Some(&self.streams_not_reading)),
             Outcome::Abandoned => (&self.streams_abandoned, None),
         };
-        add(ending, 1);
+        ending.fetch_add(1, Ordering::Release);
         if let Some(reason) = reason {
-            add(reason, 1);
+            reason.fetch_add(1, Ordering::Release);
         }
     }
 }
@@ -288,6 +291,42 @@ mod tests {
              streams_upload_timeout=8 streams_not_reading=9 bail_outs=10 bytes_parsed=11 \
              events_out=12 text_held_peak_bytes=13"
         );
+    }
+
+    /// Calls start and end while the counters are read, as they do when the
+    /// server logs them.
+    #[test]
+    fn a_snapshot_never_has_more_endings_than_starts() {
+        let metrics = Arc::new(Metrics::default());
+        let done = std::sync::atomic::AtomicBool::new(false);
+        std::thread::scope(|threads| {
+            for outcome in [Outcome::Finished, Outcome::IdleTimeout, Outcome::BailedOut] {
+                let (metrics, done) = (&metrics, &done);
+                threads.spawn(move || {
+                    while !done.load(Ordering::Relaxed) {
+                        Call::start(metrics).outcome = outcome;
+                    }
+                });
+            }
+            let mut wrong = None;
+            for _ in 0..200_000 {
+                let now = metrics.snapshot();
+                let ended = now.streams_finished
+                    + now.streams_errored
+                    + now.streams_failed
+                    + now.streams_abandoned;
+                if ended > now.streams_started
+                    || now.streams_idle_timeout > now.streams_failed
+                    || now.bail_outs > now.streams_finished
+                {
+                    wrong = Some(now);
+                    break;
+                }
+            }
+            // Before the assertion, which would leave the threads running.
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(wrong, None);
+        });
     }
 
     /// A call counts one ending, and what its handlers counted since the last

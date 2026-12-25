@@ -147,6 +147,7 @@ jobs:
           name: digests-${{ matrix.arch }}
           path: ${{ runner.temp }}/digests/
           if-no-files-found: error
+          overwrite: true # A run that is started again replaces its own.
           retention-days: 1
 
   publish:
@@ -196,6 +197,7 @@ jobs:
           echo "ui=$ui" >> "$GITHUB_OUTPUT"
       - name: Name the images
         env:
+          VERSION: ${{ needs.changes.outputs.version }}
           SERVICE_TAGS: ${{ steps.tags.outputs.svc }}
           VIEWER_TAGS: ${{ steps.tags.outputs.ui }}
           LATEST: ${{ steps.newer.outputs.latest }}
