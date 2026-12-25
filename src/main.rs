@@ -39,7 +39,8 @@
 //! Logging goes through `tracing`: `RUST_LOG` selects the filter
 //! (default `info`). A thread of its own writes the lines, so that a reader
 //! of the log who stops cannot stop a call: up to [`LOG_LINES`] wait, further
-//! ones are dropped and counted. The line at startup has the sum of the configured
+//! ones are dropped and counted, and a server that is stopped waits a second
+//! for the reader. The line at startup has the sum of the configured
 //! limits over all streams, to size a host by.
 //!
 //! Parsing runs on tokio's blocking pool, one chunk per task, and a stream
@@ -51,12 +52,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use tonic::transport::Server;
-use tracing_appender::non_blocking::ErrorCounter;
 
 use grpc_lol_html::LolHtmlGrpc;
 use grpc_lol_html::limits::CallLimits;
 use grpc_lol_html::metrics::{self, Metrics};
 use grpc_lol_html::proto::v1 as pb;
+
+mod log;
+use log::Log;
 
 /// The per-event allocation rate here is high — several heap objects per
 /// matched element, none of them retained — so the global allocator is on the
@@ -135,21 +138,30 @@ fn window_size(name: &str, bytes: usize) -> Result<u32, String> {
 /// hundred bytes.
 const LOG_LINES: usize = 1024;
 
+/// How long a server that is stopped waits for the reader of its log.
+const LOG_AT_EXIT: Duration = Duration::from_secs(1);
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let log = Log::start(LOG_LINES, std::io::stdout())?;
     // `RUST_LOG` drives the filter when set; the default is `info`, which is
     // one line per finished stream plus lifecycle events.
-    let (log, written_at_exit) = tracing_appender::non_blocking::NonBlockingBuilder::default()
-        .buffered_lines_limit(LOG_LINES)
-        .finish(std::io::stdout());
-    let dropped = log.error_counter();
+    let lines = log.clone();
     tracing_subscriber::fmt()
-        .with_writer(log)
+        .with_writer(move || lines.clone())
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
 
+    let served = run(&log);
+    // Lines that nobody read by then are lost. Saying so on the standard error
+    // could wait for the same reader.
+    log.finish(LOG_AT_EXIT);
+    served
+}
+
+fn run(log: &Log) -> Result<(), Box<dyn std::error::Error>> {
     let workers = env_usize(
         "GRPC_LOL_HTML_WORKERS",
         std::thread::available_parallelism().map_or(4, usize::from),
@@ -160,13 +172,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .worker_threads(workers)
         .build()?;
 
-    let served = runtime.block_on(serve(dropped));
-    // Writes what still waits, for as long as somebody reads.
-    drop(written_at_exit);
-    served
+    runtime.block_on(serve(log.clone()))
 }
 
-async fn serve(dropped: ErrorCounter) -> Result<(), Box<dyn std::error::Error>> {
+async fn serve(log: Log) -> Result<(), Box<dyn std::error::Error>> {
     let addr = std::env::var("GRPC_LOL_HTML_ADDR")
         .unwrap_or_else(|_| DEFAULT_ADDR.to_string())
         .parse()?;
@@ -246,7 +255,7 @@ async fn serve(dropped: ErrorCounter) -> Result<(), Box<dyn std::error::Error>> 
     metrics::spawn_reporter(
         &metrics,
         Duration::from_secs(metrics_interval as u64),
-        move || dropped.dropped_lines(),
+        move || log.lost(),
     );
     Server::builder()
         .tcp_nodelay(true)

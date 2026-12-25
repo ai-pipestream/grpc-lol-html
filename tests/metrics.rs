@@ -455,35 +455,37 @@ fn the_server_logs_the_counters() {
     assert!(elapsed >= Duration::from_secs(1), "{elapsed:?}");
 }
 
-/// Whoever reads the log may stop. The server neither waits for them nor lets a
-/// call wait.
-#[tokio::test]
-async fn a_log_that_nobody_reads_holds_up_no_call() {
-    // A pipe that is full from the start. The thread fills it and is stuck in
-    // the write until the test drops the reader.
+/// The shipped binary with a log that nobody reads. The pipe is full from the
+/// start: a thread fills it and is stuck in the write until the reader is
+/// dropped.
+async fn server_with_an_unread_log() -> (std::process::Child, std::net::SocketAddr, impl Drop) {
     let (reader, writer) = std::io::pipe().expect("a pipe");
     let mut filler = writer.try_clone().expect("a second writer");
     std::thread::spawn(move || std::io::Write::write_all(&mut filler, &vec![b'\n'; 4 << 20]));
     tokio::time::sleep(SHORT).await;
 
-    let port = std::net::TcpListener::bind("127.0.0.1:0")
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
         .and_then(|listener| listener.local_addr())
         .expect("a free port");
-    let mut child = Command::new(env!("CARGO_BIN_EXE_grpc-lol-html"))
-        .env("GRPC_LOL_HTML_ADDR", port.to_string())
+    let child = Command::new(env!("CARGO_BIN_EXE_grpc-lol-html"))
+        .env("GRPC_LOL_HTML_ADDR", addr.to_string())
         .env("GRPC_LOL_HTML_METRICS_INTERVAL_SECS", "1")
         .env("RUST_LOG", "info")
         .stdout(writer)
         .stderr(Stdio::null())
         .spawn()
         .expect("spawn the server binary");
-    let call = async {
-        while tokio::net::TcpStream::connect(port).await.is_err() {
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        // Past the first line with the counters.
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        let mut client = connect_with_window(port, 64 * 1024).await;
+    while tokio::net::TcpStream::connect(addr).await.is_err() {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    (child, addr, std::os::fd::OwnedFd::from(reader))
+}
+
+/// `calls` calls, one after the other. How many events each had at least.
+async fn events_of_calls(addr: std::net::SocketAddr, calls: usize) -> Result<usize, Status> {
+    let mut client = connect_with_window(addr, 64 * 1024).await;
+    let mut least = usize::MAX;
+    for _ in 0..calls {
         let frames = vec![options_frame(every_anchor()), chunk_frame(&anchors(1))];
         let mut events = client
             .extract(tokio_stream::iter(frames))
@@ -493,12 +495,46 @@ async fn a_log_that_nobody_reads_holds_up_no_call() {
         while events.message().await?.is_some() {
             seen += 1;
         }
-        Ok::<_, Status>(seen)
-    };
-    let seen = tokio::time::timeout(Duration::from_secs(20), call).await;
+        least = least.min(seen);
+    }
+    Ok(least)
+}
+
+/// Whoever reads the log may stop. The server neither waits for them nor lets a
+/// call wait.
+#[tokio::test]
+async fn a_log_that_nobody_reads_holds_up_no_call() {
+    let (mut child, addr, reader) = server_with_an_unread_log().await;
+    // Past the first line with the counters.
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let seen = tokio::time::timeout(Duration::from_secs(20), events_of_calls(addr, 1)).await;
     let _ = child.kill();
     let _ = child.wait();
     drop(reader);
     let seen = seen.expect("the call must not wait for the log");
     assert!(seen.expect("the call is served") > 1);
+}
+
+/// Nor does it keep a server from stopping, also with as many lines waiting as
+/// it lets wait: each call logs one.
+#[tokio::test]
+async fn a_log_that_nobody_reads_does_not_keep_the_server_from_stopping() {
+    let (mut child, addr, reader) = server_with_an_unread_log().await;
+    let seen = tokio::time::timeout(LONG, events_of_calls(addr, 1100)).await;
+    let asked = Command::new("kill").arg(child.id().to_string()).status();
+    let mut ended = None;
+    for _ in 0..200 {
+        ended = child.try_wait().expect("the server's state");
+        if ended.is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let _ = child.kill();
+    let _ = child.wait();
+    drop(reader);
+    assert!(seen.expect("in time").expect("the calls are served") > 1);
+    assert!(asked.expect("kill runs").success());
+    let ended = ended.expect("the server stops within ten seconds");
+    assert!(ended.success(), "{ended:?}");
 }
